@@ -10,8 +10,7 @@ Tests cover:
 """
 import os
 import tempfile
-from pathlib import Path
-from unittest.mock import MagicMock, Mock, patch, call
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -136,6 +135,16 @@ class TestExtractVideoId:
     def test_bare_id_passthrough(self):
         assert _extract_video_id("abc123") == "abc123"
 
+    @pytest.mark.parametrize("url", [
+        "https://www.youtube.com/shorts/abc123",
+        "https://youtube.com/live/abc123?feature=share",
+        "https://www.youtube.com/embed/abc123?start=10",
+        "https://m.youtube.com/watch?feature=share&v=abc123",
+    ])
+    def test_path_style_urls(self, url):
+        """Regression: /shorts/, /live/, /embed/ returned the whole URL."""
+        assert _extract_video_id(url) == "abc123"
+
 
 # --- Video Title ---
 
@@ -191,6 +200,16 @@ class TestExtractYoutube:
 class TestExtractArticle:
     """Tests for extract_article()."""
 
+    HTML = (
+        "<html><head><title>Fallback Title</title></head><body><p>Body text. "
+        + "word " * 100
+        + "</p></body></html>"
+    ).encode()
+
+    @staticmethod
+    def _public(url):
+        return url
+
     def test_article_scrape_success(self):
         from helper_functions.knowledge_archive_scraper import ScrapedContent
         mock_scraped = ScrapedContent(
@@ -201,15 +220,22 @@ class TestExtractArticle:
             word_count=150,
         )
 
-        with patch("helper_functions.knowledge_archive_scraper.scrape_article", return_value=mock_scraped):
+        with patch("helper_functions.link_ingestion.validate_public_url", side_effect=self._public), \
+             patch("helper_functions.link_ingestion._download_public_url",
+                   return_value=(self.HTML, "text/html", "https://example.com/article")), \
+             patch("helper_functions.knowledge_archive_scraper.scrape_article",
+                   return_value=mock_scraped) as mock_scrape:
             result = extract_article("https://example.com/article")
 
         assert result.title == "Great Article"
         assert result.source_type == "article"
         assert result.word_count == 150
+        # The scraper parses the bounded download instead of fetching itself.
+        assert mock_scrape.call_args.kwargs["html"].startswith("<html>")
+        assert mock_scrape.call_args.kwargs["fetch_html"] is not None
 
     def test_article_scrape_too_short_falls_through(self):
-        """Short article result under 75 words triggers fallback."""
+        """Short article result under 75 words falls back to plain HTML text."""
         from helper_functions.knowledge_archive_scraper import ScrapedContent
         mock_scraped = ScrapedContent(
             content="Too short.",
@@ -219,30 +245,19 @@ class TestExtractArticle:
             word_count=2,
         )
 
-        mock_resp = Mock()
-        mock_resp.text = "<html><head><title>Fallback Title</title></head><body><p>Body text. " + "word " * 100 + "</p></body></html>"
-
-        # newspaper may not be installed; inject a fake module so patch() can resolve it
-        mock_newspaper = MagicMock()
-        mock_newspaper.Article.side_effect = Exception("no newspaper")
-
-        with patch("helper_functions.knowledge_archive_scraper.scrape_article", return_value=mock_scraped), \
-             patch.dict("sys.modules", {"newspaper": mock_newspaper}), \
-             patch("requests.get", return_value=mock_resp):
+        with patch("helper_functions.link_ingestion.validate_public_url", side_effect=self._public), \
+             patch("helper_functions.link_ingestion._download_public_url",
+                   return_value=(self.HTML, "text/html", "https://example.com/short")), \
+             patch("helper_functions.knowledge_archive_scraper.scrape_article", return_value=mock_scraped):
             result = extract_article("https://example.com/short")
 
         assert result.title == "Fallback Title"
         assert result.source_type == "article"
 
     def test_all_methods_fail(self):
-        """RuntimeError when all extraction methods fail."""
-        # newspaper may not be installed; inject a fake module so patch() can resolve it
-        mock_newspaper = MagicMock()
-        mock_newspaper.Article.side_effect = Exception("fail")
-
-        with patch("helper_functions.knowledge_archive_scraper.scrape_article", side_effect=Exception("fail")), \
-             patch.dict("sys.modules", {"newspaper": mock_newspaper}), \
-             patch("requests.get", side_effect=Exception("fail")):
+        """LinkIngestionError (a RuntimeError) when the download itself fails."""
+        with patch("helper_functions.link_ingestion.validate_public_url", side_effect=self._public), \
+             patch("helper_functions.link_ingestion._download_public_url", side_effect=Exception("fail")):
             with pytest.raises(RuntimeError, match="All article extraction methods failed"):
                 extract_article("https://example.com/broken")
 
@@ -454,23 +469,12 @@ class TestExtractTakeaways:
 class TestUploadToEdith:
     """Tests for upload_to_edith()."""
 
-    @patch("helper_functions.link_ingestion.MemoryPalaceDB")
-    def test_skip_distill_stores_raw(self, mock_db_class, sample_content, sample_takeaways):
-        mock_db = Mock()
-        mock_db.add_lesson.return_value = "lesson-id-123"
-        mock_db_class.return_value = mock_db
-
-        count = upload_to_edith(sample_takeaways, sample_content, skip_distill=True)
-
-        assert count == 3
-        assert mock_db.add_lesson.call_count == 3
-
-        # Verify lesson metadata
-        first_call = mock_db.add_lesson.call_args_list[0]
-        lesson = first_call[0][0]
-        assert lesson.metadata.source == "manual"
-        assert lesson.metadata.distilled_by_model == "raw"
-        assert sample_content.source_type in lesson.metadata.tags
+    def test_skip_distill_is_rejected(self, sample_content, sample_takeaways):
+        """Raw, undistilled takeaways are never stored."""
+        db = Mock()
+        with pytest.raises(ValueError, match="skip_distill"):
+            upload_to_edith(sample_takeaways, sample_content, skip_distill=True, db=db)
+        db.add_lesson.assert_not_called()
 
     @patch("helper_functions.link_ingestion.distill_lesson")
     @patch("helper_functions.link_ingestion.MemoryPalaceDB")
@@ -492,38 +496,27 @@ class TestUploadToEdith:
         assert mock_distill.call_count == 3
         assert mock_db.get_few_shot_examples.call_count == 3
 
+    @patch("helper_functions.link_ingestion.distill_lesson")
     @patch("helper_functions.link_ingestion.MemoryPalaceDB")
-    def test_handles_individual_failures(self, mock_db_class, sample_content, sample_takeaways):
+    def test_handles_individual_failures(self, mock_db_class, mock_distill, sample_content, sample_takeaways):
         """Failures on individual lessons don't stop the batch."""
         mock_db = Mock()
+        mock_db.get_few_shot_examples.return_value = []
         mock_db.add_lesson.side_effect = [
             "id-1",
             Exception("embedding failed"),
             "id-3",
         ]
         mock_db_class.return_value = mock_db
+        mock_distill.return_value = Mock(
+            distilled_text="Focused feedback loops reveal weak assumptions before they get expensive.",
+            suggested_category="psychology",
+            suggested_tags=["learning"],
+        )
 
-        count = upload_to_edith(sample_takeaways, sample_content, skip_distill=True)
+        count = upload_to_edith(sample_takeaways, sample_content, per_item_delay_seconds=0.0)
 
         assert count == 2  # 2 of 3 succeeded
-
-    @patch("helper_functions.link_ingestion.MemoryPalaceDB")
-    def test_skip_distill_skips_source_referential_takeaway(self, mock_db_class, sample_content):
-        """Skip-distill mode rejects obvious source-referential preamble entries."""
-        mock_db = Mock()
-        mock_db.add_lesson.return_value = "lesson-id"
-        mock_db_class.return_value = mock_db
-        takeaways = [
-            "Based on the video, these are the main points from the speaker:",
-            "Focused feedback loops reveal weak assumptions before they get expensive.",
-        ]
-
-        count = upload_to_edith(takeaways, sample_content, skip_distill=True)
-
-        assert count == 1
-        assert mock_db.add_lesson.call_count == 1
-        stored = mock_db.add_lesson.call_args[0][0]
-        assert "speaker" not in stored.distilled_text.lower()
 
     @patch("helper_functions.link_ingestion.distill_lesson")
     @patch("helper_functions.link_ingestion.MemoryPalaceDB")

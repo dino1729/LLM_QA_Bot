@@ -11,7 +11,7 @@ import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Optional
+from typing import Callable, Optional
 from urllib.parse import urlparse
 
 import requests
@@ -39,29 +39,43 @@ class ScrapedContent:
     original_url_failed: bool = False
 
 
-def scrape_article(url: str, timeout: int = None) -> Optional[ScrapedContent]:
+def scrape_article(
+    url: str,
+    timeout: int = None,
+    *,
+    html: Optional[str] = None,
+    fetch_html: Optional[Callable[[str], Optional[str]]] = None,
+) -> Optional[ScrapedContent]:
     """
     Scrape article content using direct extraction with Archive.org fallback.
 
     Args:
         url: Article URL to scrape
         timeout: Request timeout in seconds (default from config)
+        html: Already-downloaded HTML for ``url``. When given, the page is
+            parsed without fetching it again.
+        fetch_html: Optional downloader ``(url) -> html``. When given, every
+            page fetch (including the Archive.org snapshot) goes through it,
+            so callers can enforce redirect validation and size limits.
 
     Returns:
         ScrapedContent or None if all methods failed
     """
     timeout = timeout or scrape_timeout
 
-    # Try primary URL via direct extraction
-    logger.info(f"Scraping {url} via direct extraction")
-    content, title = _scrape_direct(url, timeout)
+    if html is not None:
+        logger.info(f"Parsing pre-downloaded HTML for {url}")
+        content, title = parse_article_html(html, url)
+    else:
+        logger.info(f"Scraping {url} via direct extraction")
+        content, title = _scrape_direct(url, timeout, fetch_html)
 
     if content and len(content.split()) >= min_word_count:
         return _build_scraped_content(url, content, title, used_archive_org=False)
 
     # Fallback to Archive.org
     logger.info(f"Primary scrape failed for {url}, trying Archive.org")
-    archive_content, archive_title = _scrape_archive_org(url, timeout)
+    archive_content, archive_title = _scrape_archive_org(url, timeout, fetch_html)
 
     if archive_content and len(archive_content.split()) >= min_word_count:
         return _build_scraped_content(
@@ -73,7 +87,53 @@ def scrape_article(url: str, timeout: int = None) -> Optional[ScrapedContent]:
     return None
 
 
-def _scrape_direct(url: str, timeout: int) -> tuple[Optional[str], Optional[str]]:
+def parse_article_html(html: str, url: str = "") -> tuple[Optional[str], Optional[str]]:
+    """
+    Extract readable text and a title from downloaded HTML without fetching.
+
+    Tries newspaper3k on the supplied HTML first, then BeautifulSoup.
+
+    Returns:
+        Tuple of (content, title) or (None, None) if nothing readable was found
+    """
+    if not html:
+        return None, None
+
+    try:
+        from newspaper import Article
+
+        # fetch_images=False: parse() would otherwise download image URLs
+        # taken from the (untrusted) HTML.
+        article = Article(url or "about:blank", fetch_images=False)
+        article.download(input_html=html)
+        article.parse()
+        if article.text and len(article.text.split()) >= min_word_count:
+            title = article.title.strip() if article.title else None
+            return article.text.strip(), title
+    except Exception as e:
+        logger.debug(f"newspaper parse failed for {url}: {e}")
+
+    try:
+        from bs4 import BeautifulSoup
+
+        soup = BeautifulSoup(html, "html.parser")
+        for tag in soup(["script", "style", "noscript", "svg", "nav", "footer", "header", "aside"]):
+            tag.decompose()
+        title = soup.title.get_text(" ", strip=True) if soup.title else None
+        text = soup.get_text(separator="\n", strip=True)
+        if text:
+            return text, title or None
+    except Exception as e:
+        logger.debug(f"HTML parse failed for {url}: {e}")
+
+    return None, None
+
+
+def _scrape_direct(
+    url: str,
+    timeout: int,
+    fetch_html: Optional[Callable[[str], Optional[str]]] = None,
+) -> tuple[Optional[str], Optional[str]]:
     """
     Extract URL content directly.
 
@@ -81,6 +141,8 @@ def _scrape_direct(url: str, timeout: int) -> tuple[Optional[str], Optional[str]
         Tuple of (content, title) or (None, None) if failed
     """
     try:
+        if fetch_html is not None:
+            return parse_article_html(fetch_html(url) or "", url)
         return extract_web_content(url, timeout=timeout)
     except requests.exceptions.Timeout:
         logger.warning(f"Direct scrape timed out for {url}")
@@ -90,7 +152,11 @@ def _scrape_direct(url: str, timeout: int) -> tuple[Optional[str], Optional[str]
         return None, None
 
 
-def _scrape_archive_org(url: str, timeout: int) -> tuple[Optional[str], Optional[str]]:
+def _scrape_archive_org(
+    url: str,
+    timeout: int,
+    fetch_html: Optional[Callable[[str], Optional[str]]] = None,
+) -> tuple[Optional[str], Optional[str]]:
     """
     Scrape from Archive.org Wayback Machine.
 
@@ -99,8 +165,10 @@ def _scrape_archive_org(url: str, timeout: int) -> tuple[Optional[str], Optional
     """
     try:
         # Get latest snapshot
-        availability_url = f"https://archive.org/wayback/available?url={url}"
-        response = requests.get(availability_url, timeout=archive_org_timeout)
+        availability_url = "https://archive.org/wayback/available"
+        response = requests.get(
+            availability_url, params={"url": url}, timeout=archive_org_timeout
+        )
 
         if response.status_code != 200:
             logger.warning(f"Archive.org availability check failed for {url}")
@@ -127,7 +195,7 @@ def _scrape_archive_org(url: str, timeout: int) -> tuple[Optional[str], Optional
         logger.info(f"Found Archive.org snapshot: {snapshot_url}")
 
         # Scrape the archived version via direct extraction
-        return _scrape_direct(snapshot_url, timeout)
+        return _scrape_direct(snapshot_url, timeout, fetch_html)
 
     except requests.exceptions.Timeout:
         logger.warning(f"Archive.org fallback timed out for {url}")

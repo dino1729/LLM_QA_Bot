@@ -95,11 +95,18 @@ class UnifiedLLMClient:
             max(len(self.model_chain) - 1, 0),
         )
 
-    @staticmethod
-    def _strip_prefix(name: str) -> str:
-        """Strip provider prefix (openai:, ollama:) from model names."""
-        if ":" in name:
-            return name.split(":", 1)[1]
+    # Routing prefixes that may precede a model name in config or UI selectors
+    # (for example "openai:gpt-x" or "LITELLM:model"). Anything else before a
+    # colon is part of the model name itself, such as Ollama tags
+    # ("gemma3:4b", "nomic-embed-text:latest").
+    _PROVIDER_PREFIXES = ("openai", "litellm", "ollama")
+
+    @classmethod
+    def _strip_prefix(cls, name: str) -> str:
+        """Strip a known provider prefix (case-insensitive) from a model name."""
+        prefix, sep, rest = name.partition(":")
+        if sep and rest and prefix.strip().lower() in cls._PROVIDER_PREFIXES:
+            return rest
         return name
 
     @staticmethod

@@ -2,14 +2,18 @@
 Unit tests for helper_functions/vector_store.py
 Tests for SimpleVectorStore, Document, chunk_text, read_documents_from_directory
 """
-import json
-import os
 import pytest
-from unittest.mock import patch, Mock
+from unittest.mock import Mock
 from helper_functions.vector_store import (
-    SimpleVectorStore, Document, RetrievalResult,
-    cosine_similarity, chunk_text, read_documents_from_directory
+    SimpleVectorStore, Document, RetrievalResult, VectorStoreReadError,
+    chunk_text, read_documents_from_directory
 )
+
+
+def _cosine(a, b):
+    import numpy as np
+    a, b = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
+    return float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b)))
 
 
 class TestDocument:
@@ -39,21 +43,6 @@ class TestRetrievalResult:
         assert r.get_content() == "result"
 
 
-class TestCosineSimilarity:
-    def test_identical_vectors(self):
-        v = [1.0, 2.0, 3.0]
-        assert cosine_similarity(v, v) == pytest.approx(1.0)
-
-    def test_orthogonal_vectors(self):
-        assert cosine_similarity([1, 0], [0, 1]) == pytest.approx(0.0)
-
-    def test_opposite_vectors(self):
-        assert cosine_similarity([1, 0], [-1, 0]) == pytest.approx(-1.0)
-
-    def test_zero_vector(self):
-        assert cosine_similarity([0, 0], [1, 2]) == 0.0
-
-
 class TestChunkText:
     def test_short_text_no_split(self):
         text = "This is short."
@@ -74,6 +63,32 @@ class TestChunkText:
         text = "Just one sentence."
         chunks = chunk_text(text, chunk_size=10, overlap=5)
         assert len(chunks) >= 1
+
+    def test_unpunctuated_text_never_exceeds_chunk_size(self):
+        """Regression: caption text with no sentence punctuation became one chunk."""
+        text = " ".join(f"word{i}" for i in range(20000))
+        chunks = chunk_text(text, chunk_size=6000, overlap=500)
+        assert len(chunks) > 1
+        assert max(len(chunk) for chunk in chunks) <= 6000
+        assert chunks[0].split()[0] == "word0"
+        assert chunks[-1].split()[-1] == "word19999"
+
+    def test_splits_on_newlines_and_keeps_line_layout(self):
+        text = "\n".join(f"[00:{i:02d}] caption line {i} without punctuation" for i in range(40))
+        chunks = chunk_text(text, chunk_size=200, overlap=50)
+        assert all(len(chunk) <= 200 for chunk in chunks)
+        assert all(line.startswith("[00:") for chunk in chunks for line in chunk.split("\n"))
+
+    def test_hard_splits_single_oversize_word(self):
+        chunks = chunk_text("x" * 25, chunk_size=10, overlap=3)
+        assert chunks == ["x" * 10, "x" * 10, "x" * 5]
+
+    def test_consecutive_chunks_overlap(self):
+        text = " ".join(f"Sentence number {i}." for i in range(50))
+        chunks = chunk_text(text, chunk_size=100, overlap=40)
+        assert all(len(chunk) <= 100 for chunk in chunks)
+        for previous, current in zip(chunks, chunks[1:]):
+            assert current.split(". ")[0] in previous
 
 
 class TestReadDocumentsFromDirectory:
@@ -218,8 +233,8 @@ class TestSimpleVectorStore:
         results = store.search("q", top_k=2)
 
         assert [r.doc_id for r in results] == ["a", "b"]
-        assert results[0].score == pytest.approx(cosine_similarity(vectors["q"], vectors["a"]))
-        assert results[1].score == pytest.approx(cosine_similarity(vectors["q"], vectors["b"]))
+        assert results[0].score == pytest.approx(_cosine(vectors["q"], vectors["a"]))
+        assert results[1].score == pytest.approx(_cosine(vectors["q"], vectors["b"]))
         assert store.search("q", top_k=0) == []
 
     def test_search_ties_keep_insertion_order(self, tmp_path):
@@ -311,3 +326,145 @@ class TestSimpleVectorStore:
         (store_dir / "vector_store.json").write_text("not valid json")
         store = SimpleVectorStore(persist_dir=str(store_dir))
         assert len(store) == 0
+
+    def test_corrupt_file_is_copied_aside_and_never_overwritten(self, tmp_path, embed_fn):
+        store_dir = tmp_path / "store"
+        store_dir.mkdir()
+        store_file = store_dir / "vector_store.json"
+        store_file.write_text("{truncated")
+        store = SimpleVectorStore(persist_dir=str(store_dir), embed_fn=embed_fn)
+
+        backups = list(store_dir.glob("vector_store.json.corrupt-*"))
+        assert len(backups) == 1
+        assert backups[0].read_text() == "{truncated"
+
+        for write in (
+            lambda: store.insert(Document(text="new", doc_id="d1")),
+            lambda: store.insert_many([Document(text="new", doc_id="d1")]),
+            lambda: store.delete_document("d1"),
+            lambda: store.update_metadata("d1", {"k": "v"}),
+            lambda: store.replace_many([Document(text="new", doc_id="d1")], []),
+        ):
+            with pytest.raises(VectorStoreReadError):
+                write()
+        assert store_file.read_text() == "{truncated"
+        # Repeated failures reuse the same backup instead of piling up copies.
+        assert len(list(store_dir.glob("vector_store.json.corrupt-*"))) == 1
+
+    def test_corruption_after_load_blocks_writes(self, tmp_path, embed_fn):
+        store_dir = tmp_path / "store"
+        store = SimpleVectorStore(persist_dir=str(store_dir), embed_fn=embed_fn)
+        store.insert(Document(text="keep me", doc_id="d1"))
+        store_file = store_dir / "vector_store.json"
+        good = store_file.read_text()
+        store_file.write_text(good[: len(good) // 2])
+
+        with pytest.raises(VectorStoreReadError):
+            store.insert(Document(text="second", doc_id="d2"))
+        assert store_file.read_text() == good[: len(good) // 2]
+        assert list(store_dir.glob("vector_store.json.corrupt-*"))
+
+    def test_deferred_inserts_survive_refresh_from_other_writer(self, tmp_path, embed_fn):
+        """Regression: insert(persist=False) reloaded from disk and dropped earlier inserts."""
+        store_dir = str(tmp_path / "store")
+        batch = SimpleVectorStore(persist_dir=store_dir, embed_fn=embed_fn)
+        other = SimpleVectorStore(persist_dir=store_dir, embed_fn=embed_fn)
+
+        batch.insert(Document(text="pending one", doc_id="p1"), persist=False)
+        other.insert(Document(text="other writer", doc_id="o1"))
+        batch.insert(Document(text="pending two", doc_id="p2"), persist=False)
+
+        assert {"p1", "p2", "o1"} <= set(batch.docs)
+        batch.persist()
+
+        reloaded = SimpleVectorStore(persist_dir=store_dir)
+        assert set(reloaded.docs) == {"p1", "p2", "o1"}
+
+    def test_persist_only_flushes_pending_entries(self, tmp_path, embed_fn):
+        """Regression: persist() overlaid stale loaded docs over newer disk state."""
+        store_dir = str(tmp_path / "store")
+        seed = SimpleVectorStore(persist_dir=store_dir, embed_fn=embed_fn)
+        seed.insert(Document(text="lesson a", metadata={"is_forgotten": False}, doc_id="a"))
+        seed.insert(Document(text="lesson b", metadata={"is_forgotten": False}, doc_id="b"))
+        seed.insert(Document(text="lesson c", doc_id="c"))
+
+        audit = SimpleVectorStore(persist_dir=store_dir, embed_fn=embed_fn)
+        assert set(audit.docs) == {"a", "b", "c"}
+
+        bot = SimpleVectorStore(persist_dir=store_dir, embed_fn=embed_fn)
+        bot.update_metadata("a", {"is_forgotten": True})
+        bot.delete_document("c")
+
+        audit.insert(
+            Document(text="lesson b rewritten", metadata={"is_forgotten": False}, doc_id="b"),
+            persist=False,
+        )
+        audit.persist()
+
+        final = SimpleVectorStore(persist_dir=store_dir).docs
+        assert final["a"]["metadata"]["is_forgotten"] is True
+        assert "c" not in final
+        assert final["b"]["text"] == "lesson b rewritten"
+
+    def test_rewrite_keeps_concurrent_forget(self, tmp_path, embed_fn):
+        """A text rewrite of a lesson forgotten elsewhere stays forgotten."""
+        store_dir = str(tmp_path / "store")
+        audit = SimpleVectorStore(persist_dir=store_dir, embed_fn=embed_fn)
+        audit.insert(Document(text="old", metadata={"is_forgotten": False}, doc_id="a"))
+
+        bot = SimpleVectorStore(persist_dir=store_dir, embed_fn=embed_fn)
+        bot.update_metadata("a", {"is_forgotten": True})
+
+        audit.insert(
+            Document(text="new", metadata={"is_forgotten": False, "tags": "x"}, doc_id="a"),
+            persist=False,
+        )
+        audit.persist()
+
+        final = SimpleVectorStore(persist_dir=store_dir).docs["a"]
+        assert final["text"] == "new"
+        assert final["metadata"] == {"is_forgotten": True, "tags": "x"}
+
+    def test_persist_without_pending_does_not_write(self, tmp_path, embed_fn):
+        store_dir = tmp_path / "store"
+        store = SimpleVectorStore(persist_dir=str(store_dir), embed_fn=embed_fn)
+        store.persist()
+        assert not (store_dir / "vector_store.json").exists()
+
+    def test_replace_many_remove_where_runs_against_latest_file(self, tmp_path, embed_fn):
+        store_dir = str(tmp_path / "store")
+        first = SimpleVectorStore(persist_dir=store_dir, embed_fn=embed_fn)
+        second = SimpleVectorStore(persist_dir=store_dir, embed_fn=embed_fn)
+        second.insert(Document(text="old copy", metadata={"kind": "old"}, doc_id="old"))
+        second.insert(Document(text="keep", metadata={"kind": "keep"}, doc_id="keep"))
+
+        first.replace_many(
+            [Document(text="new copy", metadata={"kind": "old"}, doc_id="new")],
+            remove_where=lambda doc_id, data: data["metadata"].get("kind") == "old",
+        )
+
+        assert set(SimpleVectorStore(persist_dir=store_dir).docs) == {"new", "keep"}
+
+    def test_concurrent_threads_share_one_instance(self, tmp_path, embed_fn):
+        import threading
+
+        store = SimpleVectorStore(persist_dir=str(tmp_path / "store"), embed_fn=embed_fn)
+        errors = []
+
+        def worker(n):
+            try:
+                for i in range(10):
+                    store.insert(Document(text=f"t{n}-{i}", doc_id=f"{n}-{i}"), persist=(i % 2 == 0))
+                    store.search("query", top_k=3)
+            except Exception as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(n,)) for n in range(6)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        store.persist()
+
+        assert errors == []
+        assert len(SimpleVectorStore(persist_dir=str(tmp_path / "store"))) == 60

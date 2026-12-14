@@ -29,6 +29,7 @@ import json
 import logging
 import random
 import re
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import IntEnum, StrEnum, auto
@@ -70,7 +71,6 @@ from helper_functions.web_knowledge_db import (
 )
 from helper_functions.memory_palace_answer import (
     AnswerEngine,
-    AnswerResult,
     SourceType,
     format_answer_for_telegram,
 )
@@ -97,7 +97,6 @@ class UserIntent(StrEnum):
     GET_STATS = "get_stats"
     HELP = "help"
     FORGET = "forget"  # NEW: Forget specific knowledge
-    ARCHIVE_ARTICLE = "archive_article"  # Archive a URL to Knowledge Archive
 
 
 @dataclass
@@ -280,7 +279,6 @@ class MemoryPalaceBot:
 
         # Session context tracking (in-memory, lost on restart)
         self.session_contexts: Dict[int, List[dict]] = {}
-        self._reminder_task_started = False
         self._reminder_task: Optional[asyncio.Task] = None
         self._lesson_write_lock = asyncio.Lock()
 
@@ -309,11 +307,6 @@ class MemoryPalaceBot:
     def _get_context(self, user_id: int) -> List[dict]:
         """Get the session context for a user."""
         return self.session_contexts.get(user_id, [])
-
-    def _clear_context(self, user_id: int):
-        """Clear session context for a user."""
-        if user_id in self.session_contexts:
-            del self.session_contexts[user_id]
 
     def _get_confirmation_keyboard(self) -> InlineKeyboardMarkup:
         """Get keyboard for distillation confirmation."""
@@ -640,8 +633,8 @@ class MemoryPalaceBot:
 
         # Import here to avoid circular imports
         from helper_functions.knowledge_archive_db import KnowledgeArchiveDB
-        from helper_functions.knowledge_archive_scraper import scrape_article
         from helper_functions.knowledge_archive_processor import process_article
+        from helper_functions.link_ingestion import LinkIngestionError, scrape_public_article
 
         db = KnowledgeArchiveDB()
 
@@ -656,8 +649,12 @@ class MemoryPalaceBot:
             "Archiving article... This may take a moment."
         )
 
-        # Scrape
-        scraped = scrape_article(url)
+        # Scrape through the validated, size-capped downloader off the event loop.
+        try:
+            scraped = await asyncio.to_thread(scrape_public_article, url)
+        except LinkIngestionError as e:
+            await update.message.reply_text(f"Failed to archive: {e}")
+            return State.AWAITING_LESSON
         if scraped is None:
             await update.message.reply_text(
                 "Failed to archive: Could not scrape content from URL."
@@ -725,7 +722,7 @@ class MemoryPalaceBot:
         stats = self.db.get_category_stats()
         total = sum(stats.values())
 
-        response = f"📊 Memory Palace Statistics\n\n"
+        response = "📊 Memory Palace Statistics\n\n"
         response += f"Total lessons: {total}\n\n"
         response += "By category:\n"
 
@@ -813,15 +810,37 @@ class MemoryPalaceBot:
             "Analyzing link... Extracting the complete source."
         )
         loop = asyncio.get_running_loop()
+        # asyncio.wait_for cannot stop a to_thread worker, so the worker polls
+        # this event and stops making LLM calls once analysis is abandoned.
+        cancel_event = threading.Event()
+        progress_tasks: set = set()
 
         def report_progress(status: str) -> None:
+            if cancel_event.is_set():
+                return
+
             async def edit_progress() -> None:
+                if cancel_event.is_set():
+                    return
                 try:
                     await progress_message.edit_text(f"Analyzing link...\n\n{status}")
                 except Exception as exc:
                     logger.debug("Could not update link progress message: %s", exc)
 
-            loop.call_soon_threadsafe(asyncio.create_task, edit_progress())
+            def schedule() -> None:
+                if cancel_event.is_set():
+                    return
+                task = loop.create_task(edit_progress())
+                progress_tasks.add(task)
+                task.add_done_callback(progress_tasks.discard)
+
+            loop.call_soon_threadsafe(schedule)
+
+        def stop_progress() -> None:
+            """Stop the worker and drop progress edits so they cannot overwrite the result."""
+            cancel_event.set()
+            for task in list(progress_tasks):
+                task.cancel()
 
         try:
             analysis_timeout = getattr(
@@ -835,10 +854,12 @@ class MemoryPalaceBot:
                     url,
                     db=self.db,
                     progress=report_progress,
+                    cancel_event=cancel_event,
                 ),
                 timeout=analysis_timeout,
             )
         except asyncio.TimeoutError:
+            stop_progress()
             logger.error("Link analysis timed out for %s", url)
             await progress_message.edit_text(
                 "Link analysis timed out before a complete preview was ready. Nothing was saved."
@@ -846,10 +867,14 @@ class MemoryPalaceBot:
             self._clear_link_preview(context)
             return State.AWAITING_LESSON
         except Exception as e:
+            stop_progress()
             logger.error("Link preview failed for %s: %s", url, e)
             await progress_message.edit_text(f"Failed to analyze link: {e}")
             self._clear_link_preview(context)
             return State.AWAITING_LESSON
+        finally:
+            # Covers task cancellation (bot shutdown) as well as normal exits.
+            stop_progress()
 
         self._store_link_preview(context, preview)
         include_archive = not preview.already_archived
@@ -1000,7 +1025,7 @@ class MemoryPalaceBot:
         stats = self.db.get_category_stats()
         total = sum(stats.values())
 
-        response = f"📊 Memory Palace Statistics\n\n"
+        response = "📊 Memory Palace Statistics\n\n"
         response += f"Total lessons: {total}\n\n"
         response += "By category:\n"
 
@@ -1107,7 +1132,7 @@ class MemoryPalaceBot:
             for m in result.archive_matches:
                 sources.append(getattr(m.entry.metadata, "title", "archive")[:60])
             for m in result.knowledge_matches:
-                sources.append(getattr(m.entry.metadata, "original_query", "web")[:60])
+                sources.append(getattr(m.knowledge.metadata, "original_query", "web")[:60])
 
             if len(sources) >= 3:
                 try:
@@ -1122,6 +1147,7 @@ class MemoryPalaceBot:
                             sources,
                             bot_send,
                             chat_id,
+                            loop=asyncio.get_running_loop(),
                         )
                     )
                 except ImportError:
@@ -1149,7 +1175,7 @@ class MemoryPalaceBot:
         matching = [s for s in similar if s.similarity_score >= 0.7]
         if not matching:
             await update.message.reply_text(
-                f"I found some related lessons, but none are close enough matches:\n\n"
+                "I found some related lessons, but none are close enough matches:\n\n"
                 + "\n".join([f"  - {s.lesson.distilled_text[:60]}..." for s in similar[:3]])
                 + "\n\nBe more specific about what to forget."
             )
@@ -1239,7 +1265,6 @@ class MemoryPalaceBot:
                     save_link_preview,
                     preview,
                     save_archive=save_archive,
-                    edith_delay_seconds=0.0,
                     db=self.db,
                 )
         except Exception as e:
@@ -1290,6 +1315,7 @@ class MemoryPalaceBot:
                         trigger_wiki_ingest,
                         preview.content,
                         "ingest_link",
+                        loop=asyncio.get_running_loop(),
                     )
                 )
             except ImportError:
@@ -1663,7 +1689,12 @@ class MemoryPalaceBot:
             try:
                 from wiki.telegram_commands import trigger_wiki_ingest
                 asyncio.create_task(
-                    asyncio.to_thread(trigger_wiki_ingest, lesson, "ingest_lesson")
+                    asyncio.to_thread(
+                        trigger_wiki_ingest,
+                        lesson,
+                        "ingest_lesson",
+                        loop=asyncio.get_running_loop(),
+                    )
                 )
             except ImportError:
                 pass
@@ -1768,7 +1799,6 @@ class MemoryPalaceBot:
                 self._run_async_reminder_loop(application, user_id, interval),
                 name=self.REMINDER_JOB_NAME,
             )
-            self._reminder_task_started = True
             logger.info(
                 f"Job queue unavailable, using async reminder loop every {self.REMINDER_INTERVAL_HOURS} hours"
             )
@@ -1803,7 +1833,6 @@ class MemoryPalaceBot:
             pass
         finally:
             self._reminder_task = None
-            self._reminder_task_started = False
 
     async def _run_async_reminder_loop(
         self,
@@ -1813,20 +1842,17 @@ class MemoryPalaceBot:
     ) -> None:
         """Fallback reminder loop when PTB job queue is unavailable."""
         delay_seconds = interval.total_seconds()
-        try:
-            while True:
-                try:
-                    await asyncio.sleep(delay_seconds)
-                    await self._send_random_memory_reminder_to_chat(
-                        bot=application.bot,
-                        chat_id=chat_id,
-                    )
-                except asyncio.CancelledError:
-                    raise
-                except Exception as e:
-                    logger.warning(f"Async reminder loop iteration failed: {e}")
-        finally:
-            self._reminder_task_started = False
+        while True:
+            try:
+                await asyncio.sleep(delay_seconds)
+                await self._send_random_memory_reminder_to_chat(
+                    bot=application.bot,
+                    chat_id=chat_id,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.warning(f"Async reminder loop iteration failed: {e}")
 
     async def _send_random_memory_reminder(
         self, context: ContextTypes.DEFAULT_TYPE
@@ -1998,9 +2024,11 @@ class MemoryPalaceBot:
         # Wiki commands (registered only if wiki module is available)
         try:
             from wiki.telegram_commands import wiki_command, lint_command, wikistats_command
-            application.add_handler(CommandHandler("wiki", wiki_command))
-            application.add_handler(CommandHandler("lint", lint_command))
-            application.add_handler(CommandHandler("wikistats", wikistats_command))
+            application.add_handler(CommandHandler("wiki", authorized_only(wiki_command)))
+            application.add_handler(CommandHandler("lint", authorized_only(lint_command)))
+            application.add_handler(
+                CommandHandler("wikistats", authorized_only(wikistats_command))
+            )
             logger.info("Wiki commands registered: /wiki, /lint, /wikistats")
         except ImportError:
             logger.debug("Wiki module not available, skipping wiki commands")

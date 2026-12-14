@@ -48,11 +48,6 @@ Examples:
         help="Skip interactive approval, upload immediately",
     )
     parser.add_argument(
-        "--skip-distill",
-        action="store_true",
-        help=argparse.SUPPRESS,
-    )
-    parser.add_argument(
         "--tier",
         default=None,
         choices=["fast", "smart", "strategic"],
@@ -122,8 +117,6 @@ Examples:
     result = save_link_preview(
         preview,
         save_archive=input_type in (InputType.YOUTUBE, InputType.URL, InputType.PDF),
-        skip_distill=args.skip_distill,
-        edith_delay_seconds=0.0,
         db=db,
     )
     print(f"  EDITH lessons: {result.edith_count}/{len(preview.takeaways)} saved")

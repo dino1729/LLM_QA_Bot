@@ -13,12 +13,14 @@ import logging
 import os
 import random
 import re
+import tempfile
 import uuid
 from datetime import datetime, timedelta
 from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from filelock import FileLock
 from pydantic import BaseModel, Field
 
 from config import config
@@ -697,14 +699,7 @@ class MemoryPalaceDB:
 
     def _insert_lesson(self, lesson: Lesson, persist: bool = True) -> str:
         """Insert or overwrite a lesson by ID."""
-        doc = self._lesson_to_document(lesson)
-        try:
-            self._store.insert(doc, persist=persist)
-        except TypeError:
-            # Backwards compatibility in case insert() signature lacks persist.
-            self._store.insert(doc)
-            if not persist:
-                logger.warning("Vector store insert() does not support deferred persistence")
+        self._store.insert(self._lesson_to_document(lesson), persist=persist)
         return lesson.id
 
     def add_lesson(self, lesson: Lesson) -> str:
@@ -803,17 +798,35 @@ class MemoryPalaceDB:
 
         return random.choice(eligible) if eligible else None
 
-    def mark_as_shown(self, lesson_id: str):
-        """Mark a lesson as shown for recency tracking."""
-        history = self._load_shown_history()
-        history.append({
-            "id": lesson_id,
-            "shown_at": datetime.now().isoformat()
-        })
-
+    def _shown_history_lock(self) -> FileLock:
         self.shown_history_file.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.shown_history_file, "w") as f:
-            json.dump(history, f, indent=2)
+        return FileLock(str(self.shown_history_file) + ".lock")
+
+    def mark_as_shown(self, lesson_id: str):
+        """Mark a lesson as shown for recency tracking.
+
+        The bot and the newsletter both append here, so the read-modify-write
+        runs under a cross-process lock and the file is replaced atomically.
+        """
+        with self._shown_history_lock():
+            history = self._load_shown_history()
+            history.append({
+                "id": lesson_id,
+                "shown_at": datetime.now().isoformat()
+            })
+            fd, tmp_path = tempfile.mkstemp(
+                dir=str(self.shown_history_file.parent), suffix=".tmp"
+            )
+            try:
+                with os.fdopen(fd, "w") as f:
+                    json.dump(history, f, indent=2)
+                os.replace(tmp_path, self.shown_history_file)
+            except Exception:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
 
     def _load_shown_history(self) -> List[Dict]:
         """Load the shown history from file."""
@@ -843,8 +856,9 @@ class MemoryPalaceDB:
 
     def _reset_shown_history(self):
         """Reset the shown history when all lessons have been shown."""
-        if self.shown_history_file.exists():
-            self.shown_history_file.unlink()
+        with self._shown_history_lock():
+            if self.shown_history_file.exists():
+                self.shown_history_file.unlink()
         logger.info("Reset Memory Palace shown history")
 
     def get_all_lessons(
@@ -1039,31 +1053,6 @@ class MemoryPalaceDB:
         except Exception as e:
             logger.error(f"Error marking lesson as forgotten: {e}")
             return False
-
-    def restore_forgotten(self, lesson_id: str) -> bool:
-        """Restore a forgotten lesson."""
-        if self._store is None:
-            return False
-
-        try:
-            for doc_id, data in self._store.docs.items():
-                meta = data.get("metadata", {})
-                if meta.get("id") == lesson_id:
-                    self._store.update_metadata(
-                        doc_id,
-                        {"is_forgotten": False, "forgotten_at": None},
-                    )
-                    logger.info(f"Restored forgotten lesson {lesson_id[:8]}...")
-                    return True
-            return False
-        except Exception as e:
-            logger.error(f"Error restoring forgotten lesson: {e}")
-            return False
-
-    def get_forgotten_lessons(self) -> List[Lesson]:
-        """Get all forgotten lessons (for potential recovery)."""
-        all_lessons = self.get_all_lessons(include_forgotten=True)
-        return [l for l in all_lessons if l.metadata.is_forgotten]
 
     def get_few_shot_examples(self, count: int = 3) -> List[str]:
         """Get random lessons as few-shot examples for style consistency."""

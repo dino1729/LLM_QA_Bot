@@ -218,6 +218,7 @@ RULES:
 Respond with JSON array only (no markdown code blocks):
 ["tag1", "tag2", "tag3"]"""
 
+    response = ""
     try:
         response = client.chat_completion(
             messages=[{"role": "user", "content": prompt}],
@@ -235,7 +236,7 @@ Respond with JSON array only (no markdown code blocks):
 
     except Exception as e:
         # Try to extract tags from truncated response
-        if response:
+        if isinstance(response, str) and response:
             tag_matches = re.findall(r'"([a-z][a-z0-9-]*)"', response.lower())
             if tag_matches:
                 logger.info(f"Extracted {len(tag_matches)} tags from truncated response")
@@ -330,6 +331,6 @@ def _parse_json_response(response: str) -> any:
             if tag_matches:
                 return tag_matches
 
-    logger.error(f"Failed to parse JSON from response")
+    logger.error("Failed to parse JSON from response")
     logger.debug(f"Response was: {response_text[:500]}")
     raise json.JSONDecodeError("Could not extract JSON", response_text, 0)

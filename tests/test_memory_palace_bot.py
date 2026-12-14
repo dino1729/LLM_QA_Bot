@@ -10,7 +10,7 @@ Tests cover:
 
 import asyncio
 from datetime import datetime, timedelta, timezone
-from unittest.mock import ANY, AsyncMock, MagicMock, Mock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -770,7 +770,6 @@ class TestScheduledReminders:
 
         mock_create_task.assert_called_once()
         assert bot._reminder_task is task
-        assert bot._reminder_task_started is True
 
     @pytest.mark.asyncio
     @patch("helper_functions.memory_palace_bot.MemoryPalaceDB")
@@ -783,13 +782,11 @@ class TestScheduledReminders:
         bot = MemoryPalaceBot()
         task = asyncio.create_task(asyncio.sleep(3600))
         bot._reminder_task = task
-        bot._reminder_task_started = True
 
         await bot._shutdown_background_tasks(MagicMock())
 
         assert task.cancelled()
         assert bot._reminder_task is None
-        assert bot._reminder_task_started is False
 
     @pytest.mark.asyncio
     @patch("helper_functions.memory_palace_bot.MemoryPalaceDB")
@@ -987,6 +984,7 @@ class TestLinkPreviewFlow:
             "https://youtu.be/abc123",
             db=bot.db,
             progress=ANY,
+            cancel_event=ANY,
         )
         assert "pending_link_preview" in context.user_data
         assert context.user_data["pending_link_preview"]["source_url"] == "https://youtu.be/abc123"
@@ -1180,7 +1178,6 @@ class TestLinkPreviewFlow:
         mock_save_link_preview.assert_called_once_with(
             preview,
             save_archive=False,
-            edith_delay_seconds=0.0,
             db=bot.db,
         )
         assert "pending_link_preview" not in context.user_data
@@ -1296,7 +1293,6 @@ class TestLinkPreviewFlow:
         mock_save_link_preview.assert_called_once_with(
             preview,
             save_archive=True,
-            edith_delay_seconds=0.0,
             db=bot.db,
         )
         assert "pending_link_preview" not in context.user_data
@@ -1347,3 +1343,192 @@ class TestLinkPreviewFlow:
         assert result == State.AWAITING_LESSON
         mock_save_link_preview.assert_not_called()
         assert "pending_link_preview" not in context.user_data
+
+
+class TestLinkAnalysisCancellation:
+    """Regression: a timed-out link analysis kept running and overwrote the timeout message."""
+
+    @pytest.mark.asyncio
+    @patch("helper_functions.memory_palace_bot.prepare_link_preview")
+    @patch("helper_functions.memory_palace_bot.AnswerEngine")
+    @patch("helper_functions.memory_palace_bot.KnowledgeArchiveDB")
+    @patch("helper_functions.memory_palace_bot.WebKnowledgeDB")
+    @patch("helper_functions.memory_palace_bot.MemoryPalaceDB")
+    async def test_timeout_sets_cancel_event_and_silences_progress(
+        self, mock_db_class, _web, _archive, _engine, mock_prepare, mock_config,
+    ):
+        import threading
+
+        mock_config.link_ingestion_analysis_timeout_seconds = 0.2
+        worker_saw_cancel = threading.Event()
+        released = threading.Event()
+
+        def slow_prepare(url, db=None, progress=None, cancel_event=None):
+            progress("Extracting candidates from 3 section(s)")
+            # Simulate a long LLM call that ignores asyncio cancellation.
+            cancel_event.wait(5)
+            if cancel_event.is_set():
+                worker_saw_cancel.set()
+            progress("Extracted candidates from 1/3 sections")
+            released.set()
+            raise RuntimeError("cancelled")
+
+        mock_prepare.side_effect = slow_prepare
+        update = MagicMock()
+        update.effective_user.id = 123456789
+        progress_message = MagicMock()
+        progress_message.edit_text = AsyncMock()
+        update.message.reply_text = AsyncMock(return_value=progress_message)
+        context = MagicMock()
+        context.user_data = {}
+
+        bot = MemoryPalaceBot()
+        result = await bot._handle_link_message(update, context, "https://example.com/a")
+        await asyncio.to_thread(released.wait, 5)
+        await asyncio.sleep(0.05)  # let any late progress callbacks run
+
+        assert result == State.AWAITING_LESSON
+        assert worker_saw_cancel.is_set()
+        final_text = progress_message.edit_text.await_args_list[-1][0][0]
+        assert "timed out" in final_text
+        assert not any(
+            "1/3 sections" in call[0][0] for call in progress_message.edit_text.await_args_list
+        )
+
+
+class TestWikiIntegration:
+    @pytest.mark.asyncio
+    @patch("helper_functions.memory_palace_bot.random.random", return_value=0.99)
+    @patch("helper_functions.memory_palace_bot.format_answer_for_telegram", return_value="answer")
+    @patch("helper_functions.memory_palace_bot.AnswerEngine")
+    @patch("helper_functions.memory_palace_bot.KnowledgeArchiveDB")
+    @patch("helper_functions.memory_palace_bot.WebKnowledgeDB")
+    @patch("helper_functions.memory_palace_bot.MemoryPalaceDB")
+    async def test_very_confident_answer_with_web_knowledge_auto_files(
+        self, mock_db_class, _web, _archive, mock_engine_class, _fmt, _rand, mock_config,
+    ):
+        """Regression: SimilarWebKnowledge has .knowledge, not .entry (AttributeError)."""
+        from helper_functions.memory_palace_answer import AnswerResult, SourceType
+        from helper_functions.web_knowledge_db import (
+            ConfidenceTier, SimilarWebKnowledge, WebKnowledge, WebKnowledgeMetadata,
+        )
+
+        lesson = Lesson(
+            distilled_text="Compounding rewards patience more than intensity over long horizons.",
+            metadata=LessonMetadata(
+                category=LessonCategory.STRATEGY, original_input="raw", distilled_by_model="m",
+            ),
+        )
+        knowledge = SimilarWebKnowledge(
+            knowledge=WebKnowledge(
+                distilled_text="Index funds reduce fees and tracking error for most investors.",
+                metadata=WebKnowledgeMetadata(
+                    original_query="what are index funds",
+                    expires_at=datetime.now() + timedelta(days=7),
+                ),
+            ),
+            similarity_score=0.9,
+        )
+        result = AnswerResult(
+            answer_text="Answer text",
+            confidence_tier=ConfidenceTier.VERY_CONFIDENT,
+            source_type=SourceType.BOTH,
+            wisdom_matches=[SimilarLesson(lesson=lesson, similarity_score=0.9)] * 2,
+            knowledge_matches=[knowledge],
+        )
+        mock_engine_class.return_value.answer.return_value = result
+
+        update = MagicMock()
+        update.effective_user.id = 123456789
+        update.message.reply_text = AsyncMock()
+        context = MagicMock()
+        context.user_data = {}
+
+        bot = MemoryPalaceBot()
+        with patch("wiki.telegram_commands.trigger_wiki_auto_file"), \
+                patch("helper_functions.memory_palace_bot.asyncio.to_thread") as mock_to_thread, \
+                patch("helper_functions.memory_palace_bot.asyncio.create_task") as mock_create_task:
+            mock_to_thread.return_value = MagicMock()
+            state = await bot._handle_answer_question(update, context, "question?")
+
+        assert state == State.AWAITING_LESSON
+        mock_create_task.assert_called_once()
+        sources = mock_to_thread.call_args.args[3]
+        assert "what are index funds" in sources
+
+    @pytest.mark.asyncio
+    @patch("helper_functions.memory_palace_bot.asyncio.to_thread")
+    @patch("helper_functions.memory_palace_bot.MemoryPalaceDB")
+    async def test_wiki_ingest_receives_running_loop(self, mock_db_class, mock_to_thread, mock_config):
+        """trigger_wiki_ingest gets the event loop so it can notify from its worker thread."""
+        mock_db = MagicMock()
+        mock_db.add_lesson.return_value = "lesson-id-123456"
+        mock_db_class.return_value = mock_db
+        mock_to_thread.return_value = None
+
+        query = AsyncMock()
+        query.data = "cat_strategy"
+        query.answer = AsyncMock()
+        query.edit_message_text = AsyncMock()
+        update = MagicMock()
+        update.callback_query = query
+        context = MagicMock()
+        context.user_data = {
+            "original_input": "raw text",
+            "distilled_text": "Compounding rewards patience more than intensity over long horizons.",
+            "suggested_tags": [],
+        }
+
+        bot = MemoryPalaceBot()
+        created = []
+
+        def capture(coro):
+            created.append(coro)
+            coro.close()
+
+        with patch("wiki.telegram_commands.trigger_wiki_ingest") as mock_ingest, \
+                patch("helper_functions.memory_palace_bot.asyncio.create_task", side_effect=capture):
+            await bot.handle_category_selection(update, context)
+
+        assert created
+
+        ingest_calls = [
+            call for call in mock_to_thread.call_args_list if call.args and call.args[0] is mock_ingest
+        ]
+        assert ingest_calls, mock_to_thread.call_args_list
+        assert ingest_calls[0].kwargs["loop"] is asyncio.get_running_loop()
+
+
+class TestWikiCommandAuthorization:
+    @pytest.mark.asyncio
+    @patch("helper_functions.memory_palace_bot.MemoryPalaceDB")
+    async def test_wiki_commands_reject_unauthorized_users(self, mock_db_class, mock_config):
+        """Regression: /wiki, /lint, /wikistats were registered without authorized_only."""
+        from telegram.ext import CommandHandler
+
+        mock_db_class.return_value = MagicMock()
+        wiki_cmd, lint_cmd, stats_cmd = AsyncMock(), AsyncMock(), AsyncMock()
+        with patch("wiki.telegram_commands.wiki_command", wiki_cmd), \
+                patch("wiki.telegram_commands.lint_command", lint_cmd), \
+                patch("wiki.telegram_commands.wikistats_command", stats_cmd):
+            app = MemoryPalaceBot().build_application()
+
+        handlers = {
+            command: handler
+            for group in app.handlers.values()
+            for handler in group
+            if isinstance(handler, CommandHandler)
+            for command in handler.commands
+        }
+        for name, inner in (("wiki", wiki_cmd), ("lint", lint_cmd), ("wikistats", stats_cmd)):
+            intruder = MagicMock()
+            intruder.effective_user.id = 999
+            intruder.message.reply_text = AsyncMock()
+            await handlers[name].callback(intruder, MagicMock())
+            inner.assert_not_awaited()
+            assert "not authorized" in intruder.message.reply_text.call_args[0][0]
+
+            owner = MagicMock()
+            owner.effective_user.id = 123456789
+            await handlers[name].callback(owner, MagicMock())
+            inner.assert_awaited_once()

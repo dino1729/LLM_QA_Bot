@@ -463,12 +463,12 @@ def format_answer_for_telegram(result: AnswerResult) -> str:
         lines.append(f"\n📰 From archived article: {title} ({source})")
 
     elif result.source_type == SourceType.WEB_KNOWLEDGE and result.knowledge_matches:
-        lines.append(f"\n🌐 From web research")
+        lines.append("\n🌐 From web research")
 
     elif result.source_type == SourceType.BOTH:
-        lines.append(f"\n📚🌐 From your lessons and web research")
+        lines.append("\n📚🌐 From your lessons and web research")
 
     elif result.source_type == SourceType.ALL_SOURCES:
-        lines.append(f"\n📚📰 From your lessons and archived articles")
+        lines.append("\n📚📰 From your lessons and archived articles")
 
     return "\n".join(lines)

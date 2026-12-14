@@ -1,6 +1,5 @@
 """Tests for web_knowledge_db.py - Web Knowledge Database."""
 
-import json
 import os
 import shutil
 import tempfile

@@ -11,14 +11,15 @@ import math
 import os
 import re
 import socket
+import threading
 import time
 from collections.abc import Mapping
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, List, Optional
-from urllib.parse import urljoin, urlparse, urlunparse
+from urllib.parse import parse_qs, urljoin, urlparse, urlunparse
 
 from config import config
 from helper_functions.knowledge_archive_db import KnowledgeArchiveDB
@@ -99,7 +100,6 @@ class LinkSaveResult:
     local_memory_status: str
     archive_status: str
     duplicate_count: int = 0
-    proposed_count: int = 0
 
 
 def _config_value(name: str, default):
@@ -109,6 +109,12 @@ def _config_value(name: str, default):
 def _report(progress: ProgressCallback, message: str) -> None:
     if progress:
         progress(message)
+
+
+def _check_cancelled(cancel_event: Optional[threading.Event]) -> None:
+    """Stop a background analysis once the caller has given up on it."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise LinkIngestionError("Link analysis was cancelled.")
 
 
 def _max_workers(item_count: int) -> int:
@@ -166,14 +172,19 @@ def detect_input_type(source: str) -> str:
 
 
 def _extract_video_id(url: str) -> str:
-    """Extract video ID from YouTube URL."""
-    match = re.search(r"youtu\.be\/([^?&]+)", url)
-    if match:
-        return match.group(1)
-    if "youtube.com" in url:
-        match = re.search(r"v=([^&]+)", url)
-        if match:
-            return match.group(1)
+    """Extract the video ID from a YouTube URL (watch, youtu.be, shorts, live, embed)."""
+    parsed = urlparse(url.strip())
+    hostname = (parsed.hostname or "").lower()
+    segments = [segment for segment in parsed.path.split("/") if segment]
+    if hostname == "youtu.be":
+        if segments:
+            return segments[0]
+    elif hostname == "youtube.com" or hostname.endswith(".youtube.com"):
+        video_ids = parse_qs(parsed.query).get("v")
+        if video_ids and video_ids[0]:
+            return video_ids[0]
+        if len(segments) >= 2 and segments[0] in {"shorts", "live", "embed", "v", "e"}:
+            return segments[1]
     return url
 
 
@@ -242,71 +253,77 @@ def _download_public_url(url: str) -> tuple[bytes, str, str]:
     headers = {"User-Agent": "Mozilla/5.0 (compatible; EDITH-Memory-Palace/1.0)"}
 
     for _ in range(6):
-        response = requests.get(
-            current,
-            timeout=timeout,
-            headers=headers,
-            stream=True,
-            allow_redirects=False,
-        )
-        raw_status = getattr(response, "status_code", 200)
-        status = int(raw_status) if isinstance(raw_status, (int, float)) else 200
-        response_headers = getattr(response, "headers", {})
-        if not isinstance(response_headers, Mapping):
-            response_headers = {}
-        if status in {301, 302, 303, 307, 308}:
-            location = response_headers.get("Location")
-            if not location:
-                raise LinkIngestionError("The source returned an invalid redirect.")
-            current = validate_public_url(urljoin(current, location))
-            continue
-        if status in {401, 403}:
-            raise LinkIngestionError(
-                "The source requires authentication or blocks automated access."
-            )
-        if status == 429:
-            raise LinkIngestionError("The source rate-limited the request; try again later.")
-        if status >= 400:
-            raise LinkIngestionError(f"The source returned HTTP {status}.")
-
-        declared = response_headers.get("Content-Length")
         try:
-            declared_size = int(str(declared).strip()) if declared is not None else None
-        except (TypeError, ValueError):
-            declared_size = None
-        if declared_size is not None and declared_size > max_bytes:
+            response = requests.get(
+                current,
+                timeout=timeout,
+                headers=headers,
+                stream=True,
+                allow_redirects=False,
+            )
+        except requests.exceptions.Timeout as exc:
+            raise LinkIngestionError("The source timed out while downloading.") from exc
+        except requests.exceptions.RequestException as exc:
+            raise LinkIngestionError(f"Could not download the source: {exc}") from exc
+        try:
+            return_value = _read_response(response, current, max_bytes)
+        finally:
+            close = getattr(response, "close", None)
+            if callable(close):
+                close()
+        if isinstance(return_value, str):
+            current = return_value
+            continue
+        return return_value
+
+    raise LinkIngestionError("The source redirected too many times.")
+
+
+def _read_response(response, current: str, max_bytes: int):
+    """Return the next redirect URL, or (body, content_type, final_url)."""
+    raw_status = getattr(response, "status_code", 200)
+    status = int(raw_status) if isinstance(raw_status, (int, float)) else 200
+    response_headers = getattr(response, "headers", {})
+    if not isinstance(response_headers, Mapping):
+        response_headers = {}
+    if status in {301, 302, 303, 307, 308}:
+        location = response_headers.get("Location")
+        if not location:
+            raise LinkIngestionError("The source returned an invalid redirect.")
+        return validate_public_url(urljoin(current, location))
+    if status in {401, 403}:
+        raise LinkIngestionError(
+            "The source requires authentication or blocks automated access."
+        )
+    if status == 429:
+        raise LinkIngestionError("The source rate-limited the request; try again later.")
+    if status >= 400:
+        raise LinkIngestionError(f"The source returned HTTP {status}.")
+
+    declared = response_headers.get("Content-Length")
+    try:
+        declared_size = int(str(declared).strip()) if declared is not None else None
+    except (TypeError, ValueError):
+        declared_size = None
+    if declared_size is not None and declared_size > max_bytes:
+        raise LinkIngestionError(
+            f"The source exceeds the {max_bytes // (1024 * 1024)} MB download limit."
+        )
+    # Stream the body; never touch response.content afterwards, because a
+    # drained streaming response raises "content already consumed".
+    body = bytearray()
+    for piece in response.iter_content(chunk_size=64 * 1024):
+        if not piece:
+            continue
+        body.extend(piece)
+        if len(body) > max_bytes:
             raise LinkIngestionError(
                 f"The source exceeds the {max_bytes // (1024 * 1024)} MB download limit."
             )
-        body = bytearray()
-        iterator = response.iter_content(chunk_size=64 * 1024)
-        if not hasattr(iterator, "__iter__"):
-            fallback_content = getattr(response, "content", None)
-            if not isinstance(fallback_content, (bytes, bytearray)):
-                fallback_content = str(getattr(response, "text", "")).encode("utf-8")
-            iterator = [fallback_content]
-        for piece in iterator:
-            if not piece:
-                continue
-            body.extend(piece)
-            if len(body) > max_bytes:
-                raise LinkIngestionError(
-                    f"The source exceeds the {max_bytes // (1024 * 1024)} MB download limit."
-                )
-        if not body:
-            fallback_content = getattr(response, "content", None)
-            if isinstance(fallback_content, (bytes, bytearray)):
-                body.extend(fallback_content)
-            else:
-                response_text = getattr(response, "text", "")
-                if isinstance(response_text, str):
-                    body.extend(response_text.encode("utf-8"))
-        content_type = response_headers.get("Content-Type", "").split(";", 1)[0].lower()
-        response_url = getattr(response, "url", current)
-        final_url = validate_public_url(response_url if isinstance(response_url, str) else current)
-        return bytes(body), content_type, final_url
-
-    raise LinkIngestionError("The source redirected too many times.")
+    content_type = response_headers.get("Content-Type", "").split(";", 1)[0].lower()
+    response_url = getattr(response, "url", current)
+    final_url = validate_public_url(response_url if isinstance(response_url, str) else current)
+    return bytes(body), content_type, final_url
 
 
 def _extract_pdf_bytes(payload: bytes, source_ref: str) -> ExtractedContent:
@@ -323,7 +340,9 @@ def _extract_pdf_bytes(payload: bytes, source_ref: str) -> ExtractedContent:
         raise LinkIngestionError(
             "The PDF contains no extractable text; scanned-image OCR is not enabled."
         )
-    title = Path(urlparse(source_ref).path).stem or "PDF document"
+    path = Path(urlparse(source_ref).path)
+    # Only drop a real .pdf suffix; "/pdf/2401.00001" must keep its full name.
+    title = (path.stem if path.suffix.lower() == ".pdf" else path.name) or "PDF document"
     return ExtractedContent(
         text=text,
         title=title.replace("-", " ").replace("_", " ").strip().title(),
@@ -335,44 +354,119 @@ def _extract_pdf_bytes(payload: bytes, source_ref: str) -> ExtractedContent:
     )
 
 
+_HTML_CONTENT_TYPES = {"text/html", "application/xhtml+xml", "application/xml", "text/xml"}
+_PDF_CONTENT_TYPES = {"application/pdf", "application/x-pdf"}
+
+
+def _is_pdf_payload(payload: bytes, content_type: str) -> bool:
+    return content_type in _PDF_CONTENT_TYPES or payload.lstrip()[:5] == b"%PDF-"
+
+
+def _decode_text(payload: bytes) -> str:
+    """Decode downloaded markup using its declared or detected encoding."""
+    from bs4 import UnicodeDammit
+
+    decoded = UnicodeDammit(payload).unicode_markup
+    return decoded if decoded is not None else payload.decode("utf-8", errors="replace")
+
+
+def _fetch_public_html(url: str) -> Optional[str]:
+    """Bounded, per-hop validated HTML fetch for the article scraper."""
+    payload, content_type, _ = _download_public_url(url)
+    if _is_pdf_payload(payload, content_type):
+        return None
+    if content_type and content_type not in _HTML_CONTENT_TYPES and not content_type.startswith("text/"):
+        return None
+    return _decode_text(payload)
+
+
+def scrape_public_article(url: str):
+    """Scrape an article for the Knowledge Archive without unvalidated fetches.
+
+    Downloads through ``_download_public_url`` and lets the archive scraper
+    parse that HTML (and fetch any Archive.org snapshot through the same
+    validated downloader). Returns ``ScrapedContent`` or None.
+
+    Raises:
+        LinkIngestionError: the URL is private, blocked, too large, or not HTML.
+    """
+    from helper_functions.knowledge_archive_scraper import scrape_article
+
+    canonical = validate_public_url(url)
+    payload, content_type, final_url = _download_public_url(canonical)
+    if _is_pdf_payload(payload, content_type) or (
+        content_type and content_type not in _HTML_CONTENT_TYPES
+    ):
+        raise LinkIngestionError(
+            f"The link returned {content_type or 'non-HTML content'}; only web pages can be archived."
+        )
+    return scrape_article(final_url, html=_decode_text(payload), fetch_html=_fetch_public_html)
+
+
 def extract_pdf_url(url: str) -> ExtractedContent:
     payload, content_type, final_url = _download_public_url(url)
-    if content_type and content_type != "application/pdf" and not final_url.lower().endswith(".pdf"):
+    if not _is_pdf_payload(payload, content_type):
         raise LinkIngestionError("The link did not return a PDF document.")
     return _extract_pdf_bytes(payload, final_url)
 
 
+def _article_content(text: str, title: str, source_ref: str) -> ExtractedContent:
+    return ExtractedContent(
+        text=text,
+        title=title,
+        source_type="article",
+        source_ref=source_ref,
+        word_count=len(text.split()),
+        canonical_ref=source_ref,
+        content_hash=hashlib.sha256(text.encode("utf-8")).hexdigest(),
+    )
+
+
 def extract_article(url: str) -> ExtractedContent:
-    """Extract readable text from a public article URL."""
+    """Extract readable text from a public article URL.
+
+    The page is downloaded once through ``_download_public_url`` (every
+    redirect hop validated, size capped) and the downloaded bytes are parsed
+    locally, so no scraper ever fetches an unvalidated URL itself. PDFs served
+    without a .pdf suffix are routed by content type.
+    """
     canonical = validate_public_url(url)
     min_words = int(_config_value("min_word_count", 75))
     try:
-        from helper_functions.knowledge_archive_scraper import scrape_article
+        payload, content_type, final_url = _download_public_url(canonical)
+        if _is_pdf_payload(payload, content_type):
+            return _extract_pdf_bytes(payload, final_url)
 
-        scraped = scrape_article(canonical)
-        text = _normalize_extracted_text(scraped.content if scraped else "")
-        if text and len(text.split()) >= min_words:
-            return ExtractedContent(
-                text=text,
-                title=scraped.title or canonical,
-                source_type="article",
-                source_ref=canonical,
-                word_count=len(text.split()),
-                canonical_ref=canonical,
-                content_hash=hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        is_html = not content_type or content_type in _HTML_CONTENT_TYPES
+        if not is_html and not content_type.startswith("text/"):
+            raise LinkIngestionError(
+                f"The link returned unsupported content ({content_type}); "
+                "only web pages, plain text, and PDFs can be ingested."
             )
-    except LinkIngestionError:
-        raise
-    except Exception as exc:
-        logger.info("Primary article scrape failed, trying bounded HTML: %s", exc)
+        markup = _decode_text(payload)
 
-    try:
+        if not is_html:
+            text = _normalize_extracted_text(markup)
+            if len(text.split()) < min_words:
+                raise LinkIngestionError("The text document did not contain enough readable text.")
+            title = Path(urlparse(final_url).path).name or final_url
+            return _article_content(text, title, canonical)
+
+        try:
+            from helper_functions.knowledge_archive_scraper import scrape_article
+
+            scraped = scrape_article(final_url, html=markup, fetch_html=_fetch_public_html)
+            text = _normalize_extracted_text(scraped.content if scraped else "")
+            if text and len(text.split()) >= min_words:
+                return _article_content(text, scraped.title or canonical, canonical)
+        except LinkIngestionError:
+            raise
+        except Exception as exc:
+            logger.info("Article parser failed, falling back to plain HTML text: %s", exc)
+
         from bs4 import BeautifulSoup
 
-        payload, content_type, final_url = _download_public_url(canonical)
-        if content_type == "application/pdf" or final_url.lower().endswith(".pdf"):
-            return _extract_pdf_bytes(payload, final_url)
-        soup = BeautifulSoup(payload, "html.parser")
+        soup = BeautifulSoup(markup, "html.parser")
         for element in soup(["script", "style", "noscript", "svg"]):
             element.decompose()
         text = _normalize_extracted_text(soup.get_text(separator="\n", strip=True))
@@ -381,15 +475,7 @@ def extract_article(url: str) -> ExtractedContent:
                 "The page did not expose enough readable text; it may require JavaScript or authentication."
             )
         title = soup.title.get_text(" ", strip=True) if soup.title else final_url
-        return ExtractedContent(
-            text=text,
-            title=title,
-            source_type="article",
-            source_ref=final_url,
-            word_count=len(text.split()),
-            canonical_ref=final_url,
-            content_hash=hashlib.sha256(text.encode("utf-8")).hexdigest(),
-        )
+        return _article_content(text, title or final_url, canonical)
     except LinkIngestionError:
         raise
     except Exception as exc:
@@ -632,8 +718,14 @@ def curate_proposed_lessons(
     map_tier: Optional[str] = None,
     reduce_tier: Optional[str] = None,
     progress: ProgressCallback = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> tuple[List[ProposedLesson], int]:
-    """Map the entire source into candidates, then curate final lessons."""
+    """Map the entire source into candidates, then curate final lessons.
+
+    When ``cancel_event`` is set, pending LLM calls are abandoned and
+    ``LinkIngestionError`` is raised at the next checkpoint.
+    """
+    _check_cancelled(cancel_event)
     max_words = int(_config_value("max_words", 50000))
     if content.word_count > max_words:
         raise LinkIngestionError(
@@ -650,6 +742,7 @@ def curate_proposed_lessons(
     total = len(chunks)
 
     def map_chunk(index: int, chunk: str) -> List[dict]:
+        _check_cancelled(cancel_event)
         chunk_content = ExtractedContent(
             text=chunk,
             title=content.title,
@@ -667,15 +760,22 @@ def curate_proposed_lessons(
     # collected in section order so candidate ordering stays deterministic.
     _report(progress, f"Extracting candidates from {total} section(s)")
     with ThreadPoolExecutor(max_workers=_max_workers(total)) as executor:
-        futures = [
+        futures: List[Future] = [
             executor.submit(map_chunk, index, chunk)
             for index, chunk in enumerate(chunks, 1)
         ]
         candidates = []
-        for done, future in enumerate(futures, 1):
-            candidates.extend(future.result())
-            if total > 1:
-                _report(progress, f"Extracted candidates from {done}/{total} sections")
+        try:
+            for done, future in enumerate(futures, 1):
+                _check_cancelled(cancel_event)
+                candidates.extend(future.result())
+                if total > 1:
+                    _report(progress, f"Extracted candidates from {done}/{total} sections")
+        except BaseException:
+            for future in futures:
+                future.cancel()
+            raise
+    _check_cancelled(cancel_event)
     if not candidates:
         raise LinkIngestionError("No useful lesson candidates could be extracted.")
 
@@ -699,6 +799,7 @@ Return JSON only:
 
 CANDIDATES:
 {json.dumps(candidates, ensure_ascii=False)}"""
+    _check_cancelled(cancel_event)
     client = get_client(provider="litellm", model_tier=reduce_tier)
     model_name = getattr(client, "model", "") or reduce_tier
     proposed = []
@@ -719,10 +820,12 @@ CANDIDATES:
     except Exception as exc:
         logger.warning("Final lesson curation failed; using per-candidate fallback: %s", exc)
 
+    _check_cancelled(cancel_event)
     if len(proposed) < target:
         seen = {lesson.distilled_text.lower() for lesson in proposed}
 
         def distill_candidate(candidate: dict) -> Optional[ProposedLesson]:
+            _check_cancelled(cancel_event)
             result = distill_lesson(candidate["text"], model_tier=reduce_tier)
             return _normalize_proposed_lesson(
                 {
@@ -739,6 +842,7 @@ CANDIDATES:
         remaining = list(candidates)
         with ThreadPoolExecutor(max_workers=_max_workers(len(remaining))) as executor:
             while remaining and len(proposed) < target:
+                _check_cancelled(cancel_event)
                 wave_size = min(len(remaining), max(target - len(proposed), _max_workers(len(remaining))))
                 wave, remaining = remaining[:wave_size], remaining[wave_size:]
                 for lesson in executor.map(distill_candidate, wave):
@@ -751,42 +855,6 @@ CANDIDATES:
     return proposed, len(chunks)
 
 
-def _normalize_skip_distill_takeaway(takeaway: str) -> Optional[str]:
-    """Normalize raw takeaway text for skip-distill mode without another LLM call."""
-    text = re.sub(r"\s+", " ", (takeaway or "")).replace("**", "").strip()
-    if not text:
-        return None
-
-    rewrites = (
-        (
-            r"^\s*(?:based on|from)\s+(?:the\s+)?(?:video|podcast|article|book)[^:]*:\s*",
-            "",
-        ),
-        (
-            r"^\s*(?:based on|from)\s+(?:the\s+)?(?:video|podcast|article|book)\s*,\s*",
-            "",
-        ),
-        (
-            r"^\s*(?:here are|these are|the following|key takeaways|takeaways from)\b.*?:\s*",
-            "",
-        ),
-    )
-    for pattern, replacement in rewrites:
-        text = re.sub(pattern, replacement, text, flags=re.IGNORECASE)
-
-    text = re.sub(r"\s+", " ", text).strip()
-    if not text:
-        return None
-    if not text.endswith((".", "!", "?")):
-        text = f"{text}."
-    text = text[0].upper() + text[1:] if len(text) > 1 else text.upper()
-
-    valid, _ = is_objective_lesson_text(text)
-    if not valid:
-        return None
-    return text
-
-
 def upload_to_edith(
     takeaways: List[str],
     content: ExtractedContent,
@@ -794,59 +862,41 @@ def upload_to_edith(
     per_item_delay_seconds: float = 0.3,
     db: Optional[MemoryPalaceDB] = None,
 ) -> int:
-    """Upload takeaways to the lesson store."""
+    """Distill raw takeaways and upload them to the lesson store.
+
+    ``skip_distill`` is kept only for caller compatibility and must be False;
+    raw, undistilled takeaways are no longer stored.
+    """
+    if skip_distill:
+        raise ValueError("skip_distill is no longer supported; takeaways are always distilled.")
     db = db or MemoryPalaceDB()
     successes = 0
 
     for i, takeaway in enumerate(takeaways, 1):
         try:
-            if skip_distill:
-                from helper_functions.memory_palace_db import suggest_category
-
-                normalized_takeaway = _normalize_skip_distill_takeaway(takeaway)
-                if not normalized_takeaway:
-                    print(f"  [{i}/{len(takeaways)}] SKIPPED: non-objective takeaway format")
-                    continue
-
-                category = suggest_category(normalized_takeaway)
-                lesson = Lesson(
-                    distilled_text=normalized_takeaway,
-                    metadata=LessonMetadata(
-                        category=LessonCategory(category),
-                        source="manual",
-                        source_title=content.title,
-                        source_ref=content.canonical_ref or content.source_ref,
-                        source_type=content.source_type,
-                        original_input=f"[{content.title}] {takeaway}",
-                        distilled_by_model="raw",
-                        tags=[content.source_type],
-                    ),
+            few_shot = db.get_few_shot_examples(count=3)
+            result = distill_lesson(takeaway, few_shot_examples=few_shot)
+            valid_result, _ = is_objective_lesson_text(result.distilled_text)
+            if not valid_result:
+                print(
+                    f"  [{i}/{len(takeaways)}] SKIPPED: distillation output remained source-referential"
                 )
-            else:
-                few_shot = db.get_few_shot_examples(count=3)
-                result = distill_lesson(takeaway, few_shot_examples=few_shot)
-                valid_result, _ = is_objective_lesson_text(result.distilled_text)
-                if not valid_result:
-                    print(
-                        f"  [{i}/{len(takeaways)}] SKIPPED: distillation output remained source-referential"
-                    )
-                    continue
-                lesson = Lesson(
-                    distilled_text=result.distilled_text,
-                    metadata=LessonMetadata(
-                        category=LessonCategory(result.suggested_category),
-                        source="manual",
-                        source_title=content.title,
-                        source_ref=content.canonical_ref or content.source_ref,
-                        source_type=content.source_type,
-                        original_input=f"[{content.title}] {takeaway}",
-                        distilled_by_model=config.memory_palace_primary_model or "unknown",
-                        tags=result.suggested_tags + [content.source_type],
-                    ),
-                )
+                continue
+            lesson = Lesson(
+                distilled_text=result.distilled_text,
+                metadata=LessonMetadata(
+                    category=LessonCategory(result.suggested_category),
+                    source="manual",
+                    source_title=content.title,
+                    source_ref=content.canonical_ref or content.source_ref,
+                    source_type=content.source_type,
+                    original_input=f"[{content.title}] {takeaway}",
+                    distilled_by_model=config.memory_palace_primary_model or "unknown",
+                    tags=result.suggested_tags + [content.source_type],
+                ),
+            )
 
-            # Final guard: never persist placeholder/empty text (covers both
-            # the skip_distill and distill paths). Prevents the '...' corruption
+            # Final guard: never persist placeholder/empty text. Prevents the '...' corruption
             # that produced empty newsletter Memory Palace sections.
             meaningful, reason = is_meaningful_lesson_text(lesson.distilled_text)
             if not meaningful:
@@ -937,8 +987,10 @@ def prepare_link_preview(
     *,
     db: Optional[MemoryPalaceDB] = None,
     progress: ProgressCallback = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> LinkPreview:
     """Extract a complete source and preview final, deduplicated lessons."""
+    _check_cancelled(cancel_event)
     if "://" not in source and "." in source and "/" in source and not os.path.exists(source):
         source = f"https://{source}"
     input_type = detect_input_type(source)
@@ -952,6 +1004,7 @@ def prepare_link_preview(
         content = extract_article(source)
     else:
         content = extract_file(source)
+    _check_cancelled(cancel_event)
 
     source_ref = content.canonical_ref or content.source_ref
     already_archived = False
@@ -968,7 +1021,9 @@ def prepare_link_preview(
         map_tier=tier or str(_config_value("map_tier", "fast")),
         reduce_tier=str(_config_value("reduce_tier", "smart")),
         progress=progress,
+        cancel_event=cancel_event,
     )
+    _check_cancelled(cancel_event)
     _report(progress, "Checking the Memory Palace for duplicate lessons")
     proposed, duplicate_count = filter_duplicate_lessons(proposed, db)
     return LinkPreview(
@@ -985,13 +1040,12 @@ def prepare_link_preview(
 def save_link_preview(
     preview: LinkPreview,
     save_archive: bool = False,
-    skip_distill: bool = False,
-    edith_delay_seconds: float = 0.3,
     db: Optional[MemoryPalaceDB] = None,
 ) -> LinkSaveResult:
-    """Persist a confirmed preview to the configured stores."""
+    """Persist a confirmed preview's curated lessons, source copy, and archive entry."""
     db = db or MemoryPalaceDB()
     save_time_duplicates = 0
+    edith_count = 0
     if preview.proposed_lessons:
         proposed, save_time_duplicates = filter_duplicate_lessons(
             preview.proposed_lessons,
@@ -1018,14 +1072,6 @@ def save_link_preview(
             for item in proposed
         ]
         edith_count = len(db.add_lessons(lessons))
-    else:
-        edith_count = upload_to_edith(
-            preview.takeaways,
-            preview.content,
-            skip_distill=skip_distill,
-            per_item_delay_seconds=edith_delay_seconds,
-            db=db,
-        )
 
     try:
         local_memory_status = upload_to_local_memory(preview.content, preview.takeaways)
@@ -1047,5 +1093,4 @@ def save_link_preview(
         local_memory_status=local_memory_status,
         archive_status=archive_status,
         duplicate_count=preview.duplicate_count + save_time_duplicates,
-        proposed_count=len(preview.proposed_lessons or preview.takeaways),
     )

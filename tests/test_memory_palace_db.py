@@ -12,9 +12,9 @@ import json
 import os
 import shutil
 import tempfile
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -465,6 +465,49 @@ class TestMemoryPalaceDB:
         ok, reasons = is_objective_lesson_text(refreshed.distilled_text)
         assert ok is True, reasons
 
+    def test_deferred_rewrite_does_not_resurrect_forgotten_lesson(self, mock_config):
+        """Regression: an audit batch flush brought back a lesson the bot forgot meanwhile."""
+        audit_db = MemoryPalaceDB()
+        lesson = Lesson(
+            distilled_text="The author observes that an abundance of resources often naturally leads to wastage.",
+            metadata=LessonMetadata(
+                category=LessonCategory.PSYCHOLOGY,
+                original_input="raw",
+                distilled_by_model="migration",
+            ),
+        )
+        audit_db.add_lesson(lesson)
+        assert audit_db.get_lesson_by_id(lesson.id) is not None
+
+        bot_db = MemoryPalaceDB()
+        assert bot_db._mark_forgotten(lesson.id) is True
+
+        assert audit_db.update_lesson_text(
+            lesson.id,
+            "Abundant resources often increase wastage unless incentives enforce disciplined use.",
+            rewritten_by_model="cleanup-model",
+            persist=False,
+        )
+        audit_db.persist()
+
+        final = MemoryPalaceDB().get_lesson_by_id(lesson.id, include_forgotten=True)
+        assert final.metadata.is_forgotten is True
+        assert final.distilled_text.startswith("Abundant resources")
+
+    def test_insert_does_not_swallow_embedding_type_errors(self, mock_config):
+        """Regression: a TypeError from the embed fn was retried as a persisting insert."""
+        db = MemoryPalaceDB()
+        db._store.embed_fn = Mock(side_effect=TypeError("bad embedding input"))
+        lesson = Lesson(
+            distilled_text="Abundant resources often increase wastage unless incentives enforce disciplined use.",
+            metadata=LessonMetadata(
+                category=LessonCategory.PSYCHOLOGY, original_input="raw", distilled_by_model="m",
+            ),
+        )
+        with pytest.raises(TypeError, match="bad embedding input"):
+            db._insert_lesson(lesson, persist=False)
+        assert db._store.embed_fn.call_count == 1
+
     @pytest.mark.parametrize("bad_text", ["...", "No lesson content provided.", "Simplicity."])
     def test_update_lesson_text_rejects_placeholder(self, mock_config, bad_text):
         """update_lesson_text must not turn a valid lesson into a placeholder.
@@ -717,6 +760,23 @@ class TestShownHistory:
         recent_ids = db._get_recent_shown_ids()
         assert "recent-1" in recent_ids
         assert "recent-2" in recent_ids
+
+    def test_mark_as_shown_concurrent_writers_keep_every_entry(self, mock_config, temp_db_dir):
+        """Bot and newsletter processes append concurrently without losing entries."""
+        import threading
+
+        dbs = [MemoryPalaceDB() for _ in range(4)]
+        threads = [
+            threading.Thread(target=lambda d=d, n=n: [d.mark_as_shown(f"{n}-{i}") for i in range(10)])
+            for n, d in enumerate(dbs)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        history = json.loads((Path(temp_db_dir) / "shown_history.json").read_text())
+        assert len(history) == 40
 
     def test_reset_shown_history(self, mock_config, temp_db_dir):
         """Test resetting shown history."""

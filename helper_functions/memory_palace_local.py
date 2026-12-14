@@ -15,6 +15,7 @@ from helper_functions.vector_store import (
     SimpleVectorStore,
     Document,
     StreamingResult,
+    STORE_FILENAME,
     chunk_text,
 )
 from config import config
@@ -135,14 +136,19 @@ def save_source_copy(
     )
 
     content_hash = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
-    existing_ids = []
-    for doc_id, data in store.docs.items():
+
+    def is_previous_copy(_doc_id: str, data: Dict) -> bool:
+        # Only replace earlier source copies; save_memory() summaries for the
+        # same URL (type "memory") must survive.
         metadata = data.get("metadata", {})
-        if metadata.get("source_ref") != source_ref:
-            continue
-        if metadata.get("content_hash") == content_hash:
+        return (
+            metadata.get("type") == "source_copy"
+            and metadata.get("source_ref") == source_ref
+        )
+
+    for doc_id, data in store.docs.items():
+        if is_previous_copy(doc_id, data) and data["metadata"].get("content_hash") == content_hash:
             return "Source already saved (unchanged)"
-        existing_ids.append(doc_id)
 
     chunks = chunk_text(normalized, chunk_size=chunk_size, overlap=overlap)
     now = datetime.now().isoformat()
@@ -169,8 +175,36 @@ def save_source_copy(
             )
         )
 
-    store.replace_many(documents, existing_ids)
+    store.replace_many(documents, remove_where=is_previous_copy)
     return f"Saved complete source ({len(chunks)} chunks)"
+
+
+def _store_is_empty(persist_dir: str) -> bool:
+    """True when no store file exists yet.
+
+    Checks for vector_store.json rather than listing the directory, because
+    SimpleVectorStore always creates a vector_store.lock file next to it.
+    """
+    return not os.path.exists(os.path.join(persist_dir, STORE_FILENAME))
+
+
+def _positive_int_config(name: str, default: int) -> int:
+    value = getattr(config, name, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        return default
+    return int(value)
+
+
+def _history_messages(history, max_turns: int) -> List[Dict[str, str]]:
+    """Convert Gradio-style [[user, assistant], ...] history into chat messages."""
+    messages: List[Dict[str, str]] = []
+    for turn in list(history or [])[-max_turns:] if max_turns > 0 else []:
+        if not isinstance(turn, (list, tuple)):
+            continue
+        for role, text in zip(("user", "assistant"), turn):
+            if isinstance(text, str) and text.strip():
+                messages.append({"role": role, "content": text})
+    return messages
 
 
 def search_memories(
@@ -184,7 +218,7 @@ def search_memories(
     embedding_model = _get_embedding_model(provider)
     persist_dir = get_memory_palace_index_dir(provider, embedding_model)
 
-    if not os.path.exists(persist_dir) or not os.listdir(persist_dir):
+    if _store_is_empty(persist_dir):
         return []
 
     client = _get_client_for_model(model_name)
@@ -216,25 +250,24 @@ def prepare_memory_stream(
     embedding_model = _get_embedding_model(provider)
     persist_dir = get_memory_palace_index_dir(provider, embedding_model)
 
-    if not os.path.exists(persist_dir) or not os.listdir(persist_dir):
+    if _store_is_empty(persist_dir):
         raise ValueError("Memory Palace is empty. Please save some memories first.")
 
     client = _get_client_for_model(model_name)
     store = SimpleVectorStore(persist_dir=persist_dir, embed_fn=client.get_embedding)
     results = store.search(message, top_k=top_k)
 
-    # Cap context to avoid exceeding model context limits
-    try:
-        max_context_chars = int(config.max_input_size) or 100_000
-    except (TypeError, ValueError, AttributeError):
-        max_context_chars = 100_000
+    # Cap retrieved context with a dedicated budget: source copies are stored
+    # as ~6000-char chunks, larger than the generic max_input_size.
+    max_context_chars = _positive_int_config("memory_palace_context_chars", 24000)
     parts = []
-    current_size = 0
+    remaining = max_context_chars
     for r in results:
-        if current_size + len(r.text) > max_context_chars:
+        if remaining <= 0:
             break
-        parts.append(r.text)
-        current_size += len(r.text)
+        text = r.text if len(r.text) <= remaining else r.text[:remaining].rstrip()
+        parts.append(text)
+        remaining -= len(text) + 2
     context = "\n\n".join(parts)
 
     mp_qa_prompt = (
@@ -248,8 +281,12 @@ def prepare_memory_stream(
         "Answer: "
     )
 
+    max_turns = _positive_int_config("memory_palace_history_turns", 6)
+    messages = _history_messages(history, max_turns)
+    messages.append({"role": "user", "content": mp_qa_prompt})
+
     gen = client.stream_chat_completion(
-        messages=[{"role": "user", "content": mp_qa_prompt}],
+        messages=messages,
         temperature=config.temperature,
         max_tokens=config.max_tokens
     )

@@ -14,6 +14,7 @@ from helper_functions.link_ingestion import (
     ProposedLesson,
     _download_public_url,
     _normalize_proposed_lesson,
+    extract_article,
     curate_proposed_lessons,
     detect_input_type,
     extract_pdf_url,
@@ -73,36 +74,44 @@ def test_prepare_link_preview_reextracts_full_source_when_already_archived(
 
 @patch("helper_functions.link_ingestion.upload_to_knowledge_archive")
 @patch("helper_functions.link_ingestion.upload_to_local_memory")
-@patch("helper_functions.link_ingestion.upload_to_edith")
 def test_save_link_preview_skips_archive_when_already_archived(
-    mock_upload_to_edith,
     mock_upload_to_local,
     mock_upload_to_archive,
 ):
-    mock_upload_to_edith.return_value = 3
     mock_upload_to_local.return_value = "Saved to Memory Palace"
-
+    proposed = ProposedLesson(
+        distilled_text="Iteration exposes weak assumptions early enough for teams to correct them before they become expensive failures.",
+        category="strategy",
+        tags=["iteration"],
+    )
     preview = LinkPreview(
         content=sample_content(),
-        takeaways=[
-            "First insight about learning from mistakes and iterating quickly.",
-            "Second insight about the importance of surrounding yourself with smart people.",
-            "Third insight about eliminating debt to preserve long-term optionality.",
-        ],
+        takeaways=[proposed.distilled_text],
+        proposed_lessons=[proposed],
         already_archived=True,
     )
+    db = Mock()
+    db.check_duplicate.return_value = None
+    db.add_lessons.return_value = ["lesson-id"]
 
-    result = save_link_preview(
-        preview,
-        save_archive=True,
-        edith_delay_seconds=0.0,
-        db=Mock(),
-    )
+    result = save_link_preview(preview, save_archive=True, db=db)
 
-    assert result.edith_count == 3
+    assert result.edith_count == 1
     assert result.local_memory_status == "Saved to Memory Palace"
     assert result.archive_status == "Already in Knowledge Archive (skipped)"
     mock_upload_to_archive.assert_not_called()
+
+
+@patch("helper_functions.link_ingestion.upload_to_local_memory", return_value="saved")
+def test_save_link_preview_without_lessons_stores_nothing_in_edith(_mock_local):
+    db = Mock()
+    preview = LinkPreview(content=sample_content(), takeaways=["raw takeaway text"])
+
+    result = save_link_preview(preview, db=db)
+
+    assert result.edith_count == 0
+    db.add_lessons.assert_not_called()
+    db.add_lesson.assert_not_called()
 
 
 def test_adaptive_lesson_counts():
@@ -363,3 +372,185 @@ def test_upload_to_edith_skips_placeholder_distillation(mock_db_class, mock_dist
 
     assert stored == 0
     mock_db.add_lesson.assert_not_called()
+
+
+class _StreamingResponse:
+    """Models requests.Response with stream=True: content is unreadable once drained."""
+
+    def __init__(self, body=b"", status_code=200, headers=None, url="https://example.com/source"):
+        self.status_code = status_code
+        self.headers = headers or {}
+        self.url = url
+        self._body = body
+        self._consumed = False
+        self.closed = False
+
+    def iter_content(self, chunk_size=1):
+        self._consumed = True
+        for start in range(0, len(self._body), chunk_size):
+            yield self._body[start:start + chunk_size]
+
+    @property
+    def content(self):
+        if self._consumed:
+            raise RuntimeError("The content for this response was already consumed")
+        return self._body
+
+    def close(self):
+        self.closed = True
+
+
+@patch("helper_functions.link_ingestion.validate_public_url", side_effect=lambda url: url)
+@patch("requests.get")
+def test_download_empty_streamed_body_does_not_touch_consumed_content(mock_get, _mock_validate):
+    """Regression: an empty body fell back to response.content after iter_content."""
+    response = _StreamingResponse(b"", headers={"Content-Type": "text/html"})
+    mock_get.return_value = response
+
+    payload, content_type, _ = _download_public_url("https://example.com/source")
+
+    assert payload == b""
+    assert content_type == "text/html"
+    assert response.closed
+
+
+@patch("helper_functions.link_ingestion.socket.getaddrinfo")
+@patch("requests.get")
+def test_download_rejects_redirect_to_private_network(mock_get, mock_getaddrinfo):
+    """Regression (SSRF): a public link redirecting to metadata IPs must not be fetched."""
+    def resolve(host, *_args, **_kwargs):
+        address = "169.254.169.254" if host == "169.254.169.254" else "93.184.216.34"
+        return [(None, None, None, None, (address, 0))]
+
+    mock_getaddrinfo.side_effect = resolve
+    mock_get.return_value = _StreamingResponse(
+        status_code=302,
+        headers={"Location": "http://169.254.169.254/latest/meta-data/"},
+    )
+
+    with pytest.raises(LinkIngestionError, match="Private or local-network"):
+        _download_public_url("https://example.com/redirect")
+    assert mock_get.call_count == 1
+
+
+@patch("helper_functions.link_ingestion.validate_public_url", side_effect=lambda url: url)
+@patch("requests.get")
+def test_download_enforces_size_cap_while_streaming(mock_get, _mock_validate):
+    mock_get.return_value = _StreamingResponse(b"x" * (2 * 1024 * 1024), headers={"Content-Type": "text/html"})
+    with patch(
+        "helper_functions.link_ingestion._config_value",
+        side_effect=lambda name, default: 1024 * 1024 if name == "max_download_bytes" else default,
+    ):
+        with pytest.raises(LinkIngestionError, match="download limit"):
+            _download_public_url("https://example.com/big")
+
+
+@patch("helper_functions.link_ingestion.validate_public_url", side_effect=lambda url: url)
+@patch("helper_functions.link_ingestion._download_public_url")
+def test_extract_article_never_lets_scraper_fetch_directly(mock_download, _mock_validate):
+    """Regression (SSRF): extract_article used to hand the URL to a redirect-following scraper."""
+    html = ("<html><head><title>Safe</title></head><body><p>" + "useful words " * 80 + "</p></body></html>").encode()
+    mock_download.return_value = (html, "text/html", "https://example.com/final")
+
+    with patch("helper_functions.perplexity_search.requests.get") as unsafe_get, \
+            patch("helper_functions.knowledge_archive_scraper.requests.get") as archive_get:
+        result = extract_article("https://example.com/article")
+
+    unsafe_get.assert_not_called()
+    archive_get.assert_not_called()
+    assert result.source_type == "article"
+    assert "useful words" in result.text
+    mock_download.assert_called_once_with("https://example.com/article")
+
+
+@patch("helper_functions.link_ingestion.validate_public_url", side_effect=lambda url: url)
+@patch("helper_functions.link_ingestion._extract_pdf_bytes")
+@patch("helper_functions.link_ingestion._download_public_url")
+def test_extract_article_routes_suffixless_pdf_by_content_type(mock_download, mock_pdf, _mock_validate):
+    """Regression: arxiv.org/pdf/<id> was parsed as HTML and stored garbage text."""
+    url = "https://arxiv.org/pdf/2401.00001"
+    mock_download.return_value = (b"%PDF-1.7 binary", "application/pdf", url)
+    mock_pdf.return_value = Mock(source_type="pdf")
+
+    result = extract_article(url)
+
+    assert detect_input_type(url) == InputType.URL
+    assert result is mock_pdf.return_value
+    mock_pdf.assert_called_once_with(b"%PDF-1.7 binary", url)
+
+
+@patch("helper_functions.link_ingestion.validate_public_url", side_effect=lambda url: url)
+@patch("helper_functions.link_ingestion._download_public_url")
+def test_extract_article_rejects_binary_content_types(mock_download, _mock_validate):
+    mock_download.return_value = (b"PK\x03\x04", "application/zip", "https://example.com/file")
+    with pytest.raises(LinkIngestionError, match="unsupported content"):
+        extract_article("https://example.com/file")
+
+
+@patch("helper_functions.link_ingestion.get_client")
+@patch("helper_functions.link_ingestion.extract_takeaways")
+@patch("helper_functions.link_ingestion._token_chunks")
+def test_curate_stops_when_cancelled(mock_chunks, mock_extract, mock_get_client):
+    """Regression: a timed-out analysis kept issuing LLM calls in its worker thread."""
+    import threading
+
+    cancel = threading.Event()
+    mock_chunks.return_value = ["section 1", "section 2"]
+
+    def extract(*_args, **_kwargs):
+        cancel.set()  # the caller times out while the first section is in flight
+        return ["Candidate with enough context to support a durable lesson."]
+
+    mock_extract.side_effect = extract
+    with patch("helper_functions.link_ingestion._config_value",
+               side_effect=lambda name, default: 1 if name == "max_parallel_requests" else default):
+        with pytest.raises(LinkIngestionError, match="cancelled"):
+            curate_proposed_lessons(sample_content(), target_count=2, cancel_event=cancel)
+
+    assert mock_extract.call_count == 1
+    mock_get_client.assert_not_called()
+
+
+def test_prepare_link_preview_checks_cancel_before_extraction():
+    import threading
+
+    cancel = threading.Event()
+    cancel.set()
+    with patch("helper_functions.link_ingestion.extract_article") as mock_extract:
+        with pytest.raises(LinkIngestionError, match="cancelled"):
+            prepare_link_preview("https://example.com/article", cancel_event=cancel)
+    mock_extract.assert_not_called()
+
+
+@patch("helper_functions.link_ingestion.validate_public_url", side_effect=lambda url: url)
+@patch("helper_functions.link_ingestion._download_public_url")
+def test_scrape_public_article_parses_validated_download(mock_download, _mock_validate):
+    from helper_functions.link_ingestion import scrape_public_article
+
+    html = ("<html><head><title>Archive Me</title></head><body><p>" + "durable words " * 80 + "</p></body></html>").encode()
+    mock_download.return_value = (html, "text/html", "https://example.com/final")
+    with patch("helper_functions.knowledge_archive_scraper.extract_web_content") as unsafe:
+        scraped = scrape_public_article("https://example.com/a")
+    unsafe.assert_not_called()
+    assert scraped is not None and "durable words" in scraped.content
+
+
+@patch("helper_functions.link_ingestion.validate_public_url", side_effect=lambda url: url)
+@patch("helper_functions.link_ingestion._download_public_url")
+def test_scrape_public_article_rejects_pdf(mock_download, _mock_validate):
+    from helper_functions.link_ingestion import scrape_public_article
+
+    mock_download.return_value = (b"%PDF-1.4", "application/pdf", "https://example.com/x")
+    with pytest.raises(LinkIngestionError, match="only web pages"):
+        scrape_public_article("https://example.com/x")
+
+
+def test_suffixless_pdf_title_keeps_full_identifier():
+    from helper_functions.link_ingestion import _extract_pdf_bytes
+
+    page = Mock()
+    page.extract_text.return_value = "Readable research text"
+    with patch("pypdf.PdfReader", return_value=Mock(pages=[page])):
+        result = _extract_pdf_bytes(b"%PDF-1.7", "https://arxiv.org/pdf/2401.00001")
+    assert result.title == "2401.00001"
+    assert result.source_type == "pdf"

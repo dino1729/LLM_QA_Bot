@@ -295,8 +295,6 @@ class WebKnowledge(BaseModel):
 | `add_knowledge(knowledge)` | Add web knowledge to index | `str` (ID) |
 | `find_similar(text, top_k, include_expired)` | Semantic search | `list[SimilarWebKnowledge]` |
 | `is_stale(knowledge_id)` | Check if expired | `bool` |
-| `get_expired()` | Get all expired entries | `list[WebKnowledge]` |
-| `delete_expired()` | Remove expired entries | `int` (count) |
 | `get_stats()` | Get statistics | `dict` |
 
 ---

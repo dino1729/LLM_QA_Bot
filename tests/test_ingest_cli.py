@@ -58,7 +58,5 @@ def test_cli_uses_adaptive_defaults_and_same_db_for_preview_and_save(
     mock_save.assert_called_once_with(
         preview,
         save_archive=False,
-        skip_distill=False,
-        edith_delay_seconds=0.0,
         db=db,
     )
