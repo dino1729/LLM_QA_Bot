@@ -3,13 +3,27 @@ Unit tests for config/config.py
 Tests configuration loading from YAML and .env files
 """
 import pytest
-from unittest.mock import Mock, patch, mock_open
+from unittest.mock import patch, mock_open
 import sys
 import os
 import yaml
 
 # Add parent directory to path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+
+
+@pytest.fixture(autouse=True)
+def _restore_real_config():
+    """Reload the real config after each test.
+
+    Several tests reload config.config under a mocked open()/yaml, which would
+    otherwise leave the shared module populated with fake or empty values for
+    every test that runs afterwards.
+    """
+    yield
+    import importlib
+    if "config.config" in sys.modules:
+        importlib.reload(sys.modules["config.config"])
 
 
 class TestConfigLoading:
@@ -109,7 +123,6 @@ cors:
     })
     def test_env_loading(self):
         """Test .env loading and environment variable override"""
-        from config import config
         
         # Environment variables should be accessible via os.environ (standard)
         # config.py doesn't automatically map all env vars to attributes unless explicitly coded
