@@ -982,6 +982,24 @@ def _extract_topic_from_prompt(user_message: str) -> str:
     return match.group(1).strip() if match else ""
 
 
+_LESSON_META_PREFIXES = (
+    "the user wants", "user wants", "user says", "user is asking",
+    "we need to", "we need", "we must", "let me provide", "let me think", "let me",
+    "let's think step by step", "here's", "here is", "i'll provide", "i'll", "i will",
+    "task:", "topic:", "provide a", "generate", "create a lesson",
+    "write a lesson", "this lesson", "this response", "my response",
+    "to answer this", "in response", "based on", "reasoning process", "analysis",
+)
+# A meta line *starts* with one of the prefixes as whole words (so "Generated"
+# or "Analysis-driven" do not match).
+_LESSON_META_LINE_RE = re.compile(
+    r"^\s*(?:" + "|".join(re.escape(p) for p in _LESSON_META_PREFIXES) + r")(?![A-Za-z])",
+    re.IGNORECASE,
+)
+_KEY_INSIGHT_LINE_RE = re.compile(r"(?im)^[ \t*#>_]*\[KEY INSIGHT\]")
+_ROLE_LABEL_RE = re.compile(r"^(?:assistant|edith)\s*:\s*", re.IGNORECASE)
+
+
 def _clean_lesson_response(message: str) -> Optional[str]:
     """Normalize and validate a lesson response. Return None when unusable."""
     logger.debug(
@@ -996,63 +1014,33 @@ def _clean_lesson_response(message: str) -> Optional[str]:
 
     cleaned = message.strip()
 
-    reasoning_patterns = [
-        "the user wants", "user wants", "user says", "user is asking",
-        "we need to", "we need", "we must", "let me provide", "let me",
-        "here's", "here is", "i'll provide", "i'll", "i will",
-        "task:", "topic:", "provide a", "generate", "create a lesson",
-        "write a lesson", "this lesson", "this response", "my response",
-        "to answer this", "in response", "based on"
-    ]
+    # Preamble is whatever precedes the first line that opens with the
+    # [KEY INSIGHT] marker. Only whole leading lines are dropped; lesson
+    # content is never edited at the substring level.
+    marker_line = _KEY_INSIGHT_LINE_RE.search(cleaned)
+    if marker_line:
+        cleaned = cleaned[marker_line.start():].strip()
+    else:
+        lines = cleaned.split("\n")
+        start_idx = 0
+        for i, line in enumerate(lines):
+            if line.strip() and not _LESSON_META_LINE_RE.match(line):
+                start_idx = i
+                break
+        cleaned = "\n".join(lines[start_idx:]).strip()
 
-    lines = cleaned.split("\n")
-    start_idx = 0
-    for i, line in enumerate(lines):
-        if line.strip() and not any(
-            pattern in line.lower() for pattern in reasoning_patterns
-        ):
-            start_idx = i
-            break
-    cleaned = "\n".join(lines[start_idx:]).strip()
-
-    if cleaned.lower().startswith("assistant:"):
-        cleaned = cleaned[len("assistant:") :].strip()
-    if cleaned.lower().startswith("assistant"):
-        cleaned = cleaned[len("assistant") :].strip()
-    if cleaned.lower().startswith("edith"):
-        cleaned = cleaned[len("edith") :].strip()
+    cleaned = _ROLE_LABEL_RE.sub("", cleaned, count=1).strip()
 
     for marker in ["[KEY INSIGHT]", "[HISTORICAL]", "[APPLICATION]"]:
         if marker.lower() not in cleaned.lower():
             logger.warning("Missing required marker (%s)", marker)
             return None
 
-    reasoning_patterns += [
-        "reasoning process",
-        "let's think step by step",
-        "analysis",
-        "let me think",
-        "i will",
-    ]
-    for pattern in reasoning_patterns:
-        cleaned = re.sub(pattern, "", cleaned, flags=re.IGNORECASE)
-
-    cleaned = re.sub(r"(?m)^\s*(analysis|reasoning):\s*", "", cleaned, flags=re.I)
+    # Drop line-leading reasoning labels such as "Analysis:" or "Thinking:".
     cleaned = re.sub(
-        r"(?m)^\s*(thinking|thought process):\s*", "", cleaned, flags=re.I
+        r"(?im)^\s*(analysis|reasoning|thinking|thought process):\s*", "", cleaned
     )
     cleaned = cleaned.strip()
-
-    if cleaned.lower().startswith(("[key insight", "key insight")) is False:
-        if "[KEY INSIGHT]" not in cleaned:
-            cleaned = "[KEY INSIGHT]\n" + cleaned
-
-    first_para = cleaned.split("\n\n")[0] if "\n\n" in cleaned else cleaned[:250]
-    if any(pattern in first_para.lower() for pattern in reasoning_patterns):
-        logger.debug("Found reasoning patterns in first paragraph, using second paragraph")
-        paragraphs = cleaned.split("\n\n")
-        if len(paragraphs) > 1:
-            cleaned = "\n\n".join(paragraphs[1:]).strip()
 
     if cleaned and len(cleaned) > 200:
         return cleaned

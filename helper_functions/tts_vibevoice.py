@@ -7,10 +7,58 @@ import glob
 import os
 import time
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Dict, List, Optional
 
 import numpy as np
-import pyaudio
+
+
+def find_vibevoice_path() -> Optional[str]:
+    """Find the VibeVoice installation directory without loading any model.
+
+    Set the VIBEVOICE_PATH env var to override discovery; otherwise common
+    locations relative to the home and working directories are searched.
+    """
+    possible_paths = [
+        Path.home() / "myprojects" / "VibeVoice",
+        Path.cwd().parent / "VibeVoice",
+        Path.cwd() / "VibeVoice",
+    ]
+
+    env_path = os.environ.get("VIBEVOICE_PATH")
+    if env_path:
+        possible_paths.insert(0, Path(env_path))
+
+    try:
+        import vibevoice
+        pkg_path = Path(vibevoice.__file__).parent.parent
+        possible_paths.insert(0, pkg_path)
+    except Exception:
+        pass
+
+    for path in possible_paths:
+        if path.exists() and (path / "demo" / "voices").exists():
+            return str(path)
+
+    return None
+
+
+def scan_voice_presets(vibevoice_path: Optional[str]) -> Dict[str, str]:
+    """Return {preset_name: absolute .pt path} for an installation, sorted by name."""
+    if not vibevoice_path:
+        return {}
+    voices_dir = os.path.join(vibevoice_path, "demo", "voices", "streaming_model")
+    if not os.path.exists(voices_dir):
+        return {}
+    presets = {}
+    for pt_file in glob.glob(os.path.join(voices_dir, "**", "*.pt"), recursive=True):
+        name = os.path.splitext(os.path.basename(pt_file))[0].lower()
+        presets[name] = os.path.abspath(pt_file)
+    return dict(sorted(presets.items()))
+
+
+def list_speakers(vibevoice_path: Optional[str] = None) -> List[str]:
+    """Return available speaker preset names without loading the TTS model."""
+    return list(scan_voice_presets(vibevoice_path or find_vibevoice_path()).keys())
 
 
 class _DictWithAttrs:
@@ -71,7 +119,7 @@ class VibeVoiceTTS:
         """Initialize VibeVoice TTS.
 
         Args:
-            speaker: Speaker name to use (default: wayne). Run list_speakers() for available.
+            speaker: Speaker name to use (default: wayne). Run tts_vibevoice.list_speakers() for available presets.
             device: Device to use ('cpu', 'cuda', or 'mps'). Overridden by use_gpu.
             use_gpu: If True, forces CUDA device for maximum speed.
             model_path: HuggingFace model path or local path.
@@ -107,33 +155,8 @@ class VibeVoiceTTS:
         self._initialize_model()
 
     def _find_vibevoice_path(self) -> Optional[str]:
-        """Find the VibeVoice installation directory.
-
-        Set the VIBEVOICE_PATH env var to override discovery; otherwise common
-        locations relative to the home and working directories are searched.
-        """
-        possible_paths = [
-            Path.home() / "myprojects" / "VibeVoice",
-            Path.cwd().parent / "VibeVoice",
-            Path.cwd() / "VibeVoice",
-        ]
-
-        env_path = os.environ.get("VIBEVOICE_PATH")
-        if env_path:
-            possible_paths.insert(0, Path(env_path))
-
-        try:
-            import vibevoice
-            pkg_path = Path(vibevoice.__file__).parent.parent
-            possible_paths.insert(0, pkg_path)
-        except Exception:
-            pass
-
-        for path in possible_paths:
-            if path.exists() and (path / "demo" / "voices").exists():
-                return str(path)
-
-        return None
+        """Find the VibeVoice installation directory."""
+        return find_vibevoice_path()
 
     def _scan_voice_presets(self) -> None:
         """Scan for available voice preset files."""
@@ -144,18 +167,11 @@ class VibeVoiceTTS:
             return
 
         voices_dir = os.path.join(self.vibevoice_path, "demo", "voices", "streaming_model")
-
         if not os.path.exists(voices_dir):
             print(f"-> Warning: Voices directory not found at {voices_dir}")
             return
 
-        pt_files = glob.glob(os.path.join(voices_dir, "**", "*.pt"), recursive=True)
-
-        for pt_file in pt_files:
-            name = os.path.splitext(os.path.basename(pt_file))[0].lower()
-            self._available_voices[name] = os.path.abspath(pt_file)
-
-        self._available_voices = dict(sorted(self._available_voices.items()))
+        self._available_voices = scan_voice_presets(self.vibevoice_path)
 
         if self._available_voices:
             print(f"-> Found {len(self._available_voices)} voice presets")
@@ -412,7 +428,13 @@ class VibeVoiceTTS:
         if self._model is None:
             self._initialize_model()
 
-        text = text.replace("'", "'").replace('"', '"').replace('"', '"')
+        # Normalize typographic quotes to ASCII for the tokenizer.
+        text = (
+            text.replace("\u2018", "'")
+            .replace("\u2019", "'")
+            .replace("\u201c", '"')
+            .replace("\u201d", '"')
+        )
 
         # Use provided cfg_scale or fall back to instance default
         effective_cfg_scale = cfg_scale if cfg_scale is not None else self.cfg_scale
@@ -478,79 +500,5 @@ class VibeVoiceTTS:
             traceback.print_exc()
             return np.zeros(0, dtype=np.float32)
 
-    def _chunk_audio(self, audio_data: np.ndarray, chunk_size: int) -> List[np.ndarray]:
-        """Split audio into chunks for playback with amplitude monitoring."""
-        return [audio_data[i : i + chunk_size] for i in range(0, len(audio_data), chunk_size)]
 
-    def play_audio_with_amplitude(
-        self,
-        audio_data: np.ndarray,
-        amplitude_callback: Optional[Callable[[float], None]] = None,
-        chunk_duration: float = 0.02,
-    ) -> None:
-        """Play audio with optional amplitude callback for animation."""
-        if audio_data is None or len(audio_data) == 0:
-            if amplitude_callback:
-                amplitude_callback(0.0)
-            return
-
-        audio_float = audio_data.astype(np.float32, copy=False)
-        chunk_size = max(1, int(self.sample_rate * chunk_duration))
-        chunks = self._chunk_audio(audio_float, chunk_size)
-        if not chunks:
-            return
-
-        rms_values = [float(np.sqrt(np.mean(np.square(chunk)) + 1e-8)) for chunk in chunks]
-        max_rms = max(rms_values) or 1.0
-        normalized_levels = [min(rms / max_rms, 1.0) for rms in rms_values]
-
-        audio_int16 = np.clip(audio_float * 32767.0, -32768, 32767).astype(np.int16)
-
-        pa = pyaudio.PyAudio()
-        stream = None
-
-        try:
-            stream = pa.open(
-                format=pyaudio.paInt16,
-                channels=1,
-                rate=self.sample_rate,
-                output=True,
-                frames_per_buffer=4096,
-            )
-
-            cursor = 0
-            for chunk, level in zip(chunks, normalized_levels):
-                frames = audio_int16[cursor : cursor + len(chunk)]
-                stream.write(frames.tobytes())
-                cursor += len(chunk)
-                if amplitude_callback:
-                    amplitude_callback(level)
-        finally:
-            if stream is not None:
-                try:
-                    output_latency = stream.get_output_latency()
-                except Exception:
-                    output_latency = 0.0
-
-                drain_wait = (
-                    max(output_latency, chunk_duration)
-                    if output_latency and output_latency > 0
-                    else chunk_duration
-                )
-                if drain_wait > 0:
-                    time.sleep(drain_wait)
-
-                if amplitude_callback:
-                    amplitude_callback(0.0)
-                stream.stop_stream()
-                stream.close()
-            elif amplitude_callback:
-                amplitude_callback(0.0)
-            pa.terminate()
-
-    def list_speakers(self) -> List[str]:
-        """Return list of available speaker voices."""
-        return list(self._available_voices.keys())
-
-
-__all__ = ["VibeVoiceTTS"]
+__all__ = ["VibeVoiceTTS", "find_vibevoice_path", "list_speakers", "scan_voice_presets"]

@@ -35,9 +35,11 @@ TTS OPTIONS (Chatterbox is the default):
                         LLM text generation includes paralinguistic tags
                         ([laugh], [chuckle], [cough]) for expressive speech synthesis.
 --podcast               Transform the news briefing into a two-persona dialogue (Rick and Morty style).
---voice VOICE           Voice preset for VibeVoice TTS (default: en-davis_man).
+--voice VOICE           VibeVoice preset for both progress and news audio with --local-tts
+                        (default: en-frank_man for progress, en-mike_man for news).
 --progress-voice VOICE  Voice for year progress report (Chatterbox mode).
-                        Overrides both config setting and randomization.
+                        Overrides config, randomization, and the voice recorded
+                        in the bundle for --full-cache runs.
 --news-voice VOICE      Voice for news briefing (Chatterbox mode).
 --list-voices           List available VibeVoice voice presets and exit.
 --list-chatterbox-voices List available Chatterbox voice files in voices/ folder and exit.
@@ -45,23 +47,22 @@ TTS OPTIONS (Chatterbox is the default):
 VOICE RANDOMIZATION:
 Set 'newsletter_progress_voice_randomize: true' in config.yml to randomly select
 a different voice from the voices/ folder for each run. CLI --progress-voice
-overrides this setting. The news voice is never randomized.
+overrides this setting. The news voice is never randomized. The voice chosen
+for the persona text is the same one cloned for audio, and is recorded in the
+bundle as meta.progress_voice_used so --full-cache reuses it.
 """
 
 import argparse
+import calendar
 import logging
 import random
 from datetime import datetime
-from pathlib import Path
 from pathlib import Path
 
 # Helper functions for audio, email, and HTML rendering
 from helper_functions.audio_processors import text_to_speech_nospeak
 from helper_functions.email_utils import send_email
 from helper_functions.html_templates import (
-    format_news_items_html,
-    format_news_section,
-    generate_html_news_template,
     render_newsletter_html_from_bundle,
     render_year_progress_html_from_bundle,
 )
@@ -69,17 +70,13 @@ from helper_functions.html_templates import (
 from helper_functions.lesson_utils import (
     get_random_lesson,
     get_random_personality,
-    generate_lesson_response as _generate_lesson_response,
     parse_lesson_to_dict,
-    _get_fallback_lesson,
 )
 # Cache management for news sources
 from helper_functions.news_cache import (
-    CACHE_MAX_AGE_HOURS,
-    NEWS_CACHE_FILENAME,
     get_cache_info,
     load_news_cache,
-    save_news_cache,
+    merge_and_save_news_cache,
 )
 from helper_functions.news_researcher import gather_daily_news
 # LLM generation and parsing
@@ -87,11 +84,6 @@ from helper_functions.newsletter_generation import (
     generate_gpt_response,
     generate_gpt_response_voicebot,
     generate_newsletter_sections,
-)
-from helper_functions.newsletter_parsing import (
-    generate_fallback_newsletter_sections,
-    parse_newsletter_item,
-    parse_newsletter_text_to_sections,
 )
 # State management and bundle building
 from helper_functions.progress_bundle import (
@@ -101,7 +93,6 @@ from helper_functions.progress_bundle import (
     time_left_in_year,
     write_bundle_json,
 )
-from helper_functions.quote_utils import generate_quote as _generate_quote, _get_fallback_quote
 from helper_functions.weather_utils import get_weather, get_weather_forecast, get_weather_location
 from helper_functions.llm_client import get_client
 
@@ -116,9 +107,9 @@ except ImportError:
 # Cache one TTS instance per voice for efficiency
 _vibevoice_tts_cache = {}
 
-# Chatterbox TTS instances (lazy-loaded for --chatterbox-tts mode)
-# Cache one TTS instance per model type
-_chatterbox_tts_cache = {}
+NEWS_CATEGORIES = ("technology", "financial", "india")
+DEFAULT_VIBEVOICE_PROGRESS_SPEAKER = "en-frank_man"
+DEFAULT_VIBEVOICE_NEWS_SPEAKER = "en-mike_man"
 
 
 def get_random_voice_from_folder(voices_folder: str = "voices") -> str:
@@ -149,26 +140,22 @@ def get_random_voice_from_folder(voices_folder: str = "voices") -> str:
     return voice_name
 
 
-def get_chatterbox_tts(model_type: str = "turbo"):
+def get_shared_chatterbox_tts():
     """
-    Get or create a Chatterbox TTS instance for the specified model type.
-    Uses a cache to reuse TTS instances for the same model, improving performance.
+    Return the process-wide Chatterbox instance.
+
+    Delegates to tts_chatterbox.get_chatterbox_tts so the reporter and the
+    podcast orchestrator share one cached model (one copy in GPU memory).
     """
-    global _chatterbox_tts_cache
+    from config import config
+    from helper_functions.tts_chatterbox import get_chatterbox_tts
 
-    if model_type not in _chatterbox_tts_cache:
-        from helper_functions.tts_chatterbox import ChatterboxTTS
-        from config import config
-
-        tts = ChatterboxTTS(
-            model_type=model_type,
-            cfg_weight=config.chatterbox_tts_cfg_weight,
-            exaggeration=config.chatterbox_tts_exaggeration,
-            device=config.chatterbox_tts_device,
-        )
-        _chatterbox_tts_cache[model_type] = tts
-
-    return _chatterbox_tts_cache[model_type]
+    return get_chatterbox_tts(
+        model_type=config.chatterbox_tts_model_type,
+        device=config.chatterbox_tts_device,
+        cfg_weight=config.chatterbox_tts_cfg_weight,
+        exaggeration=config.chatterbox_tts_exaggeration,
+    )
 
 
 def chatterbox_text_to_speech(
@@ -192,13 +179,19 @@ def chatterbox_text_to_speech(
     Returns:
         True if audio was successfully generated and saved, False otherwise.
     """
-    from pathlib import Path
     from config import config
     from helper_functions.tts_chatterbox import split_text_for_chatterbox
     import numpy as np
 
+    # The shared instance may have been created by another caller with
+    # different defaults, so pass the configured values explicitly.
+    if cfg_weight is None:
+        cfg_weight = config.chatterbox_tts_cfg_weight
+    if exaggeration is None:
+        exaggeration = config.chatterbox_tts_exaggeration
+
     try:
-        tts = get_chatterbox_tts(model_type=config.chatterbox_tts_model_type)
+        tts = get_shared_chatterbox_tts()
 
         # Use provided voice_name, or fall back to config defaults
         actual_voice = voice_name or config.newsletter_progress_voice or config.chatterbox_tts_default_voice
@@ -291,20 +284,21 @@ def vibevoice_text_to_speech(
     text: str,
     output_path: str,
     speaker: str = "wayne",
-    temperature: float = 1.1,
-    top_p: float = 0.95,
-    cfg_scale: float = 2.0,
+    temperature: float = None,
+    top_p: float = None,
+    cfg_scale: float = None,
     excitement_level: str = "high",
     speed_multiplier: float = 1.15
 ) -> bool:
     """
     Convert text to speech using on-device VibeVoice TTS.
     Optimized for excitement and varied speed.
+
+    temperature/top_p/cfg_scale default to the excitement preset; any value
+    passed explicitly wins over the preset.
     """
     import soundfile as sf
-    from pathlib import Path
     from scipy import signal
-    import numpy as np
 
     # Excitement presets mapping
     excitement_presets = {
@@ -314,10 +308,12 @@ def vibevoice_text_to_speech(
         "very_high": {"temperature": 1.3, "top_p": 0.98, "cfg_scale": 2.5},
     }
 
-    if excitement_level in excitement_presets:
-        preset = excitement_presets[excitement_level]
+    preset = excitement_presets.get(excitement_level, excitement_presets["high"])
+    if temperature is None:
         temperature = preset["temperature"]
+    if top_p is None:
         top_p = preset["top_p"]
+    if cfg_scale is None:
         cfg_scale = preset["cfg_scale"]
 
     try:
@@ -371,7 +367,6 @@ logger = logging.getLogger(__name__)
 
 OUTPUT_DIR = Path("newsletter_research_data")
 LLM_PROVIDER = "litellm"
-model_names = ["LITELLM_SMART", "LITELLM_STRATEGIC"] if LLM_PROVIDER == "litellm" else ["OLLAMA_SMART", "OLLAMA_STRATEGIC"]
 
 
 def generate_quote(random_personality, model_tier: str = "smart", model_name: str = None):
@@ -385,56 +380,87 @@ def generate_quote(random_personality, model_tier: str = "smart", model_name: st
         qu.get_client = original
 
 
-def generate_lesson_response(user_message, model_tier: str = "smart", model_name: str = None):
-    """Wrapper for lesson generation using the unified LLM client."""
-    import helper_functions.lesson_utils as lu
-    original = lu.get_client
-    lu.get_client = get_client
+def resolve_progress_voice(args, config) -> str | None:
+    """Pick the progress voice: CLI > randomized (if enabled) > config."""
+    if args.progress_voice:
+        return args.progress_voice
+    if config.newsletter_progress_voice_randomize:
+        return get_random_voice_from_folder()
+    return config.newsletter_progress_voice
+
+
+def format_quote_for_prompt(quote_text: str, quote_author: str) -> str:
+    """Return a single-quoted 'quote - author' line (generate_quote already adds quotes)."""
+    text = (quote_text or "").strip()
+    text = text.strip('"\u201c\u201d').strip()
+    return f'"{text}" - {quote_author}'
+
+
+def _usable_news(text) -> bool:
+    """True for real gathered news (not None/empty or a legacy error string)."""
+    return (
+        isinstance(text, str)
+        and bool(text.strip())
+        and not text.lstrip().startswith("Unable to gather news")
+    )
+
+
+def _basic_news_fallback(category: str) -> str:
+    return (
+        f"Fresh {category} news could not be gathered for "
+        f"{datetime.now().strftime('%B %d, %Y')}. Sources were unreachable during this run."
+    )
+
+
+def _load_same_day_bundle_news(output_dir: Path) -> dict:
+    """Raw news sources from today's latest bundle, if one exists."""
+    latest = output_dir / "daily_bundle_latest.json"
+    if not latest.exists():
+        return {}
     try:
-        result = lu.generate_lesson_response(user_message, LLM_PROVIDER, model_tier=model_tier, model_name=model_name)
-        fallback = lu._get_fallback_lesson(lu._extract_topic_from_prompt(user_message))
-        if result != fallback:
-            return result
+        bundle = load_bundle_json(latest)
+        if bundle.get("meta", {}).get("date_iso") != datetime.now().strftime("%Y-%m-%d"):
+            return {}
+        return bundle.get("news", {}).get("raw_sources") or {}
+    except Exception as e:
+        logger.warning("Could not read latest bundle for news fallback: %s", e)
+        return {}
 
-        raw_response = get_client(
-            provider=LLM_PROVIDER,
-            model_tier=model_tier,
-            model_name=model_name,
-        ).chat_completion(
-            messages=[{"role": "user", "content": user_message}],
-            max_tokens=4000,
-            temperature=0.65,
-        )
 
-        cleaned_lines = []
-        started = False
-        reasoning_prefixes = (
-            "the user wants",
-            "user wants",
-            "let me",
-            "here is",
-            "here's",
-            "i'll provide",
-            "i will provide",
-            "my response",
-        )
-        for line in (raw_response or "").splitlines():
-            stripped = line.strip()
-            lower = stripped.lower()
-            if not started:
-                if not stripped:
-                    continue
-                if any(lower.startswith(prefix) for prefix in reasoning_prefixes):
-                    continue
-                started = True
-            cleaned_lines.append(line)
+def gather_news_with_fallback(provider: str, output_dir: Path) -> dict:
+    """
+    Gather all news categories. Only successful categories are written to the
+    cache (merged over today's existing cache). Failed categories are filled
+    from today's cache or bundle when available, else from a short readable
+    placeholder, so error text never reaches the cache or the prompts.
+    """
+    gathered = {cat: gather_daily_news(category=cat, provider=provider) for cat in NEWS_CATEGORIES}
+    failed = [cat for cat, text in gathered.items() if not _usable_news(text)]
 
-        cleaned = "\n".join(cleaned_lines).strip()
-        if cleaned and len(cleaned) > 200:
-            return cleaned
-        return result
-    finally:
-        lu.get_client = original
+    previous = {}
+    if failed:
+        logger.warning("News gathering failed for: %s", ", ".join(failed))
+        previous = load_news_cache(output_dir=output_dir) or {}
+        bundle_news = _load_same_day_bundle_news(output_dir)
+        for cat in failed:
+            if not _usable_news(previous.get(cat)) and _usable_news(bundle_news.get(cat)):
+                previous[cat] = bundle_news[cat]
+
+    merge_and_save_news_cache(
+        {cat: text for cat, text in gathered.items() if _usable_news(text)},
+        output_dir=output_dir,
+    )
+
+    result = {}
+    for cat in NEWS_CATEGORIES:
+        if cat not in failed:
+            result[cat] = gathered[cat]
+        elif _usable_news(previous.get(cat)):
+            logger.info("Using previously cached %s news", cat)
+            result[cat] = previous[cat]
+        else:
+            result[cat] = _basic_news_fallback(cat)
+    return result
 
 
 def get_memory_palace_lesson(mark_shown: bool = True) -> dict | None:
@@ -502,7 +528,7 @@ def parse_arguments():
     parser.add_argument('--chatterbox-tts', action='store_true', help='Use Chatterbox TTS (default, kept for compatibility)')
     parser.add_argument('--riva-tts', action='store_true', help='Use NVIDIA Riva cloud TTS instead of Chatterbox')
     parser.add_argument('--podcast', action='store_true', help='Generate two-persona news podcast dialogue')
-    parser.add_argument('--voice', type=str, default='en-davis_man', help='VibeVoice preset')
+    parser.add_argument('--voice', type=str, default=None, help='VibeVoice preset for --local-tts (progress and news)')
     parser.add_argument('--progress-voice', type=str, default=None, help='Chatterbox progress voice')
     parser.add_argument('--news-voice', type=str, default=None, help='Chatterbox news voice')
     parser.add_argument('--list-voices', action='store_true', help='List VibeVoice presets')
@@ -548,18 +574,31 @@ def main():
     # Chatterbox is now the default TTS - use_chatterbox is True unless riva-tts or local-tts is specified
     use_chatterbox = not args.riva_tts and not args.local_tts
 
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    news_cache_file = OUTPUT_DIR / NEWS_CACHE_FILENAME
+    # Handle informational flags (these exit before any generation work)
+    if args.list_voices:
+        from helper_functions.tts_vibevoice import list_speakers
 
-    # Handle informational flags
+        print("\n" + "=" * 60 + "\nVIBEVOICE AVAILABLE VOICE PRESETS\n" + "=" * 60)
+        speakers = list_speakers()
+        if speakers:
+            for name in speakers:
+                print(f"    - {name}")
+        else:
+            print("  No VibeVoice presets found (set VIBEVOICE_PATH to your VibeVoice checkout)")
+        return
+
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
     if args.cache_info:
         cache_info = get_cache_info(output_dir=OUTPUT_DIR)
         print("\n" + "=" * 60 + "\nNEWS CACHE STATUS\n" + "=" * 60)
-        if cache_info:
+        if not cache_info:
+            print("  Status: No cache found")
+        elif cache_info.get("error"):
+            print(f"  Status: UNREADABLE ({cache_info['error']})")
+        else:
             print(f"  Status: {'VALID' if cache_info.get('is_valid') else 'EXPIRED'}")
             print(f"  Age: {cache_info['age_hours']:.1f} hours")
-        else:
-            print("  Status: No cache found")
         return
 
     if args.list_chatterbox_voices:
@@ -578,9 +617,9 @@ def main():
             return
         bundle = load_bundle_json(latest_bundle_path)
         year_progress_html = render_year_progress_html_from_bundle(bundle)
-        save_to_output_dir(year_progress_html, "year_progress_report.html")
+        save_to_output_dir(year_progress_html, "year_progress_report.html", OUTPUT_DIR)
         newsletter_html = render_newsletter_html_from_bundle(bundle)
-        save_to_output_dir(newsletter_html, "news_newsletter_report.html")
+        save_to_output_dir(newsletter_html, "news_newsletter_report.html", OUTPUT_DIR)
         print("✓ HTML regeneration complete!")
         return
 
@@ -598,6 +637,7 @@ def main():
     voicebot_script = None
     year_progress_gpt_response = None
     podcast_turns = None
+    cached_progress_voice = None
 
     # [CACHING] Load state from bundle if --full-cache is used
     if args.full_cache:
@@ -620,6 +660,7 @@ def main():
                     podcast_turns = [DialogueTurn.from_dict(t) for t in cached_turns]
                 
                 year_progress_gpt_response = bundle["progress"].get("year_progress_script", None)
+                cached_progress_voice = bundle.get("meta", {}).get("progress_voice_used")
                 print(f"✓ Loaded full state from {bundle['meta']['date_iso']}")
             except Exception as e:
                 print(f"⚠ Failed to load full cache: {e}")
@@ -647,14 +688,15 @@ def main():
     else:
         random_personality = quote_author
 
-    # Memory Palace lesson (curated insights from past learning)
-    mp_lesson = None
-    if not args.no_memory_palace and MEMORY_PALACE_AVAILABLE:
-        mp_lesson = get_memory_palace_lesson(mark_shown=True)
-        if mp_lesson:
-            print(f"📚 Memory Palace lesson: [{mp_lesson['topic']}] {mp_lesson['key_insight'][:60]}...")
-
     if not lesson_dict:
+        # Memory Palace lesson (curated insights from past learning). Only fetched
+        # when a lesson is actually needed, and test runs do not consume it.
+        mp_lesson = None
+        if not args.no_memory_palace and MEMORY_PALACE_AVAILABLE:
+            mp_lesson = get_memory_palace_lesson(mark_shown=not args.test)
+            if mp_lesson:
+                print(f"📚 Memory Palace lesson: [{mp_lesson['topic']}] {mp_lesson['key_insight'][:60]}...")
+
         # Blend strategy: if Memory Palace lesson exists and blend is enabled, use both
         # Otherwise, generate a new lesson from existing JSON files
         if mp_lesson and config.memory_palace_blend_with_generated:
@@ -690,12 +732,7 @@ def main():
 
         if news_raw_sources is None:
             news_provider = "litellm" if LLM_PROVIDER == "litellm" else "ollama"
-            news_raw_sources = {
-                "technology": gather_daily_news(category="technology", provider=news_provider),
-                "financial": gather_daily_news(category="financial", provider=news_provider),
-                "india": gather_daily_news(category="india", provider=news_provider),
-            }
-            save_news_cache(news_raw_sources, output_dir=OUTPUT_DIR)
+            news_raw_sources = gather_news_with_fallback(news_provider, OUTPUT_DIR)
 
         news_update_tech = news_raw_sources.get("technology", "")
         news_update_financial = news_raw_sources.get("financial", "")
@@ -733,18 +770,17 @@ def main():
         print("\n📅 Progress-only mode: skipping news generation")
 
     # [CACHING] Year Progress script
-    if not year_progress_gpt_response:
-        # Use CLI arg first, then randomize if enabled, then config, for persona (voice cloning uses same persona for text generation)
+    # The persona used for the script text is resolved exactly once and reused
+    # for voice cloning, so randomization cannot pick two different voices.
+    progress_persona = None
+    if year_progress_gpt_response:
+        # Script came from the bundle (--full-cache): keep the voice it was written for.
         if use_chatterbox:
-            if args.progress_voice:
-                progress_persona = args.progress_voice
-            elif config.newsletter_progress_voice_randomize:
-                progress_persona = get_random_voice_from_folder()
-            else:
-                progress_persona = config.newsletter_progress_voice
-        else:
-            progress_persona = None
-        
+            progress_persona = args.progress_voice or cached_progress_voice or resolve_progress_voice(args, config)
+    else:
+        if use_chatterbox:
+            progress_persona = resolve_progress_voice(args, config)
+
         # Build comprehensive prompt with all progress data
         lesson_text = ""
         if lesson_dict:
@@ -791,7 +827,7 @@ Application: {lesson_dict.get('application', '')}
         progress_prompt = f"""Create a spoken year progress announcement that covers ALL of the following:
 
 YEAR PROGRESS:
-- Days completed: {days_completed} out of 365
+- Days completed: {days_completed} out of {366 if calendar.isleap(datetime.now().year) else 365}
 - Days remaining: {days_left}
 - Weeks completed: {weeks_completed}
 - Percent complete: {round(100 - percent_days_left, 1)}%
@@ -803,7 +839,7 @@ CURRENT WEATHER:
 {forecast_text}
 
 INSPIRATIONAL QUOTE:
-"{quote_text}" - {quote_author}
+{format_quote_for_prompt(quote_text, quote_author)}
 {lesson_text}
 YOU MUST include and discuss:
 1. The year progress statistics (days completed, days left, percentage)
@@ -831,19 +867,19 @@ Make it conversational, motivating, and tie everything together naturally. When 
     )
     
     # Add voice metadata to bundle for tracking (especially useful when randomization is enabled)
-    if use_chatterbox and 'progress_persona' in locals():
+    if use_chatterbox and progress_persona:
         bundle.setdefault('meta', {})['progress_voice_used'] = progress_persona
     
     write_bundle_json(bundle, OUTPUT_DIR)
 
     # Render HTML
     year_progress_html = render_year_progress_html_from_bundle(bundle)
-    save_to_output_dir(year_progress_html, "year_progress_report.html")
+    save_to_output_dir(year_progress_html, "year_progress_report.html", OUTPUT_DIR)
 
     newsletter_html = None
     if not args.progress_only:
         newsletter_html = render_newsletter_html_from_bundle(bundle)
-        save_to_output_dir(newsletter_html, "news_newsletter_report.html")
+        save_to_output_dir(newsletter_html, "news_newsletter_report.html", OUTPUT_DIR)
 
     # [REVIEW] Handle transcript review before final steps
     if args.review:
@@ -862,30 +898,26 @@ Make it conversational, motivating, and tie everything together naturally. When 
 
     # [TTS] Audio generation phase - Chatterbox is the default
     if not args.skip_audio:
+        want_news_audio = not args.progress_only and not args.skip_news_audio
         if args.riva_tts:
             # NVIDIA Riva cloud TTS
             text_to_speech_nospeak(year_progress_gpt_response, str(OUTPUT_DIR / "year_progress_report.mp3"), speed=1.5)
-            if not args.progress_only and voicebot_script:
+            if want_news_audio and voicebot_script:
                 text_to_speech_nospeak(voicebot_script, str(OUTPUT_DIR / "news_update_report.mp3"), speed=1.5)
         elif args.local_tts:
-            # VibeVoice local TTS
-            vibevoice_text_to_speech(year_progress_gpt_response, str(OUTPUT_DIR / "year_progress_report.wav"), speaker="en-frank_man")
-            if not args.progress_only and voicebot_script:
-                vibevoice_text_to_speech(voicebot_script, str(OUTPUT_DIR / "news_update_report.wav"), speaker="en-mike_man")
+            # VibeVoice local TTS (--voice overrides both default speakers)
+            progress_speaker = args.voice or DEFAULT_VIBEVOICE_PROGRESS_SPEAKER
+            news_speaker = args.voice or DEFAULT_VIBEVOICE_NEWS_SPEAKER
+            vibevoice_text_to_speech(year_progress_gpt_response, str(OUTPUT_DIR / "year_progress_report.wav"), speaker=progress_speaker)
+            if want_news_audio and voicebot_script:
+                vibevoice_text_to_speech(voicebot_script, str(OUTPUT_DIR / "news_update_report.wav"), speaker=news_speaker)
         else:
-            # Chatterbox TTS (default) - GPU-accelerated voice cloning
-            # Determine progress voice: CLI arg > randomize (if enabled) > config
-            if args.progress_voice:
-                progress_voice = args.progress_voice
-            elif config.newsletter_progress_voice_randomize:
-                progress_voice = get_random_voice_from_folder()
-            else:
-                progress_voice = config.newsletter_progress_voice
-            
-            chatterbox_text_to_speech(year_progress_gpt_response, str(OUTPUT_DIR / "year_progress_report.wav"), voice_name=progress_voice)
+            # Chatterbox TTS (default) - GPU-accelerated voice cloning, using
+            # the same voice the progress script persona was written for.
+            chatterbox_text_to_speech(year_progress_gpt_response, str(OUTPUT_DIR / "year_progress_report.wav"), voice_name=progress_persona)
 
             # Generate News Audio (Podcast or Single) - skip if progress-only
-            if not args.progress_only and not args.skip_news_audio:
+            if want_news_audio:
                 if is_podcast and podcast_turns:
                     from helper_functions.podcast_orchestrator import PodcastOrchestrator
                     orchestrator = PodcastOrchestrator(config, use_chatterbox=True)

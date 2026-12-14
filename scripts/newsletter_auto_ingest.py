@@ -18,6 +18,7 @@ Design goals:
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import logging
@@ -526,37 +527,38 @@ def _try_wiki_maintenance(state_file: Path) -> None:
         logger.exception("Wiki maintenance failed (non-fatal)")
 
 
-def ingest_newsletter_url(url: str, model_tier: str, dry_run: bool = False) -> Dict:
-    if dry_run:
-        return {
-            "url": url,
-            "status": "dry_run",
-            "edith_lessons_saved": 0,
-            "local_memory_status": "dry_run",
-            "takeaway_count": 0,
-        }
+def _run_step(
+    step: str,
+    fn,
+    url: str,
+    max_retries: int,
+    base_retry_delay_seconds: float,
+    sleep_fn,
+) -> Tuple[bool, object, int]:
+    """Run one ingestion step with its own exponential-backoff retries.
 
-    content = extract_article(url)
-    takeaway_count = determine_takeaway_count(content.word_count)
-    takeaways = extract_takeaways(content, takeaway_count, model_tier)
-
-    if not takeaways:
-        raise RuntimeError(f"No takeaways extracted for URL: {url}")
-
-    edith_saved = upload_to_edith(takeaways, content, skip_distill=False)
-    local_status = upload_to_local_memory(content, takeaways)
-    upload_to_knowledge_archive(content)
-
-    # Wiki hook: update wiki pages (non-blocking, failure-safe)
-    _try_wiki_update(content, "ingest_newsletter")
-
-    return {
-        "url": url,
-        "status": "success",
-        "edith_lessons_saved": edith_saved,
-        "local_memory_status": local_status,
-        "takeaway_count": len(takeaways),
-    }
+    Returns (succeeded, value_or_error_text, attempts_used).
+    """
+    last_error = ""
+    for attempt in range(max_retries + 1):
+        try:
+            return True, fn(), attempt + 1
+        except Exception as exc:
+            last_error = str(exc) or exc.__class__.__name__
+            if attempt >= max_retries:
+                break
+            delay = base_retry_delay_seconds * (2 ** attempt)
+            logger.warning(
+                "Step %s failed for %s (attempt %d/%d): %s. Retrying in %.1fs",
+                step,
+                url,
+                attempt + 1,
+                max_retries + 1,
+                exc,
+                delay,
+            )
+            sleep_fn(delay)
+    return False, last_error or "unknown_error", max_retries + 1
 
 
 def ingest_with_retry(
@@ -567,31 +569,97 @@ def ingest_with_retry(
     dry_run: bool = False,
     sleep_fn=time.sleep,
 ) -> Dict:
-    last_error = ""
-    for attempt in range(max_retries + 1):
-        try:
-            result = ingest_newsletter_url(url, model_tier=model_tier, dry_run=dry_run)
-            result["attempts"] = attempt + 1
-            return {"success": True, "result": result}
-        except Exception as exc:
-            last_error = str(exc)
-            if attempt >= max_retries:
-                break
-            delay = base_retry_delay_seconds * (2 ** attempt)
-            logger.warning(
-                "Ingestion failed for %s (attempt %d/%d): %s. Retrying in %.1fs",
-                url,
-                attempt + 1,
-                max_retries + 1,
-                exc,
-                delay,
-            )
-            sleep_fn(delay)
+    """Ingest one newsletter URL, retrying each step independently.
+
+    Steps run in order and each completed step is recorded, so a later failure
+    never re-runs an earlier one. In particular the non-idempotent EDITH upload
+    runs at most once per successful attempt. Local Memory Palace and Knowledge
+    Archive uploads are best effort: their failures are reported as warnings
+    and do not fail the URL.
+    """
+    if dry_run:
+        return {
+            "success": True,
+            "result": {
+                "url": url,
+                "status": "dry_run",
+                "edith_lessons_saved": 0,
+                "local_memory_status": "dry_run",
+                "takeaway_count": 0,
+                "attempts": 0,
+                "completed_steps": [],
+                "warnings": [],
+            },
+        }
+
+    completed_steps: List[str] = []
+    step_attempts: Dict[str, int] = {}
+    warnings: List[str] = []
+
+    def run(step: str, fn) -> Tuple[bool, object]:
+        ok, value, attempts = _run_step(
+            step, fn, url, max_retries, base_retry_delay_seconds, sleep_fn
+        )
+        step_attempts[step] = attempts
+        if ok:
+            completed_steps.append(step)
+        return ok, value
+
+    def failure(step: str, error: object) -> Dict:
+        return {
+            "success": False,
+            "error": f"{step}: {error}",
+            "failed_step": step,
+            "attempts": sum(step_attempts.values()),
+            "step_attempts": dict(step_attempts),
+            "completed_steps": list(completed_steps),
+        }
+
+    ok, content = run("extract", lambda: extract_article(url))
+    if not ok:
+        return failure("extract", content)
+
+    def _takeaways():
+        found = extract_takeaways(content, determine_takeaway_count(content.word_count), model_tier)
+        if not found:
+            raise RuntimeError(f"No takeaways extracted for URL: {url}")
+        return found
+
+    ok, takeaways = run("takeaways", _takeaways)
+    if not ok:
+        return failure("takeaways", takeaways)
+
+    ok, edith_saved = run("edith", lambda: upload_to_edith(takeaways, content, skip_distill=False))
+    if not ok:
+        return failure("edith", edith_saved)
+
+    ok, local_status = run("local_memory", lambda: upload_to_local_memory(content, takeaways))
+    if not ok:
+        warnings.append(f"local_memory: {local_status}")
+        logger.warning("Local Memory Palace upload failed for %s (non-fatal): %s", url, local_status)
+        local_status = f"failed: {local_status}"
+
+    ok, archive_status = run("knowledge_archive", lambda: upload_to_knowledge_archive(content))
+    if not ok:
+        warnings.append(f"knowledge_archive: {archive_status}")
+        logger.warning("Knowledge Archive upload failed for %s (non-fatal): %s", url, archive_status)
+
+    # Wiki hook: update wiki pages (non-blocking, failure-safe)
+    _try_wiki_update(content, "ingest_newsletter")
 
     return {
-        "success": False,
-        "error": last_error or "unknown_error",
-        "attempts": max_retries + 1,
+        "success": True,
+        "result": {
+            "url": url,
+            "status": "success",
+            "edith_lessons_saved": edith_saved,
+            "local_memory_status": local_status,
+            "takeaway_count": len(takeaways),
+            "attempts": sum(step_attempts.values()),
+            "step_attempts": dict(step_attempts),
+            "completed_steps": list(completed_steps),
+            "warnings": warnings,
+        },
     }
 
 
@@ -810,8 +878,16 @@ def run_pipeline(
         },
     }
 
+    def persist_state() -> None:
+        # A dry run validates feeds/filters only; it must never record entries
+        # as seen, complete a backfill, or bump failure counters on disk.
+        if not dry_run:
+            save_state_atomic(state_file, state)
+
     with single_run_lock(lock_file):
         state = load_state(state_file)
+        if dry_run:
+            state = copy.deepcopy(state)
         state_dir.mkdir(parents=True, exist_ok=True)
 
         for source in sources:
@@ -872,14 +948,14 @@ def run_pipeline(
                             f"Feed fetch/parse failed: {feed_error}; listing fallback failed: {listing_exc}"
                         )
                         source_state["consecutive_failures"] = int(source_state.get("consecutive_failures", 0)) + 1
-                        save_state_atomic(state_file, state)
+                        persist_state()
                         continue
                     source_summary["errors"].append(f"Listing fallback failed: {listing_exc}")
 
             if feed_error is not None and not source_summary["used_listing_fallback"]:
                 source_summary["errors"].append(f"Feed fetch/parse failed: {feed_error}")
                 source_state["consecutive_failures"] = int(source_state.get("consecutive_failures", 0)) + 1
-                save_state_atomic(state_file, state)
+                persist_state()
                 continue
 
             candidates, skipped_after_backfill, unseen_count = select_candidates(
@@ -911,10 +987,13 @@ def run_pipeline(
 
                 if result["success"]:
                     source_summary["ingested"] += 1
-                    mark_seen(source_state, candidate.entry_id, max_seen_ids=max_seen_ids)
-                    source_state["last_success_at"] = _utc_now_iso()
-                    source_state["consecutive_failures"] = 0
-                    save_state_atomic(state_file, state)
+                    for warning in result.get("result", {}).get("warnings", []) or []:
+                        source_summary["errors"].append(f"{candidate.link} (non-fatal) {warning}")
+                    if not dry_run:
+                        mark_seen(source_state, candidate.entry_id, max_seen_ids=max_seen_ids)
+                        source_state["last_success_at"] = _utc_now_iso()
+                        source_state["consecutive_failures"] = 0
+                    persist_state()
                 else:
                     all_candidates_succeeded = False
                     source_summary["failed"] += 1
@@ -924,15 +1003,15 @@ def run_pipeline(
                     source_state["consecutive_failures"] = int(
                         source_state.get("consecutive_failures", 0)
                     ) + 1
-                    save_state_atomic(state_file, state)
+                    persist_state()
 
             # On successful initial backfill, mark remaining older entries as seen.
-            if not source_state.get("backfill_completed", False):
+            if not dry_run and not source_state.get("backfill_completed", False):
                 if not candidates or all_candidates_succeeded:
                     for skipped_id in skipped_after_backfill:
                         mark_seen(source_state, skipped_id, max_seen_ids=max_seen_ids)
                     source_state["backfill_completed"] = True
-                    save_state_atomic(state_file, state)
+                    persist_state()
 
             if timed_out:
                 break
@@ -947,8 +1026,9 @@ def run_pipeline(
         summary["totals"]["ingested"] = sum(s["ingested"] for s in summary["sources"])
         summary["totals"]["failed"] = sum(s["failed"] for s in summary["sources"])
 
-        state["last_run_at"] = summary["finished_at"]
-        save_state_atomic(state_file, state)
+        if not dry_run:
+            state["last_run_at"] = summary["finished_at"]
+        persist_state()
 
     summary_path = write_run_logs(log_dir, summary)
     logger.info("Run summary saved to %s", summary_path)

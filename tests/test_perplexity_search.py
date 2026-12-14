@@ -69,30 +69,3 @@ class TestResearchWrappers:
         assert "Research Report" in result
         assert "https://example.com/ai" in result
         mock_search.assert_called_once()
-
-    @patch("helper_functions.news_researcher.extract_page_content")
-    @patch("helper_functions.news_researcher.search_with_perplexity")
-    def test_search_fresh_sources_uses_perplexity(
-        self,
-        mock_search,
-        mock_extract,
-    ):
-        from helper_functions.news_researcher import search_fresh_sources
-
-        mock_search.return_value = [
-            {
-                "title": "AI News",
-                "url": "https://example.com/ai",
-                "snippet": "2026-03-17 latest AI system launch.",
-                "date": "2026-03-17",
-            }
-        ]
-        mock_extract.return_value = "Detailed article body for the AI news item."
-
-        results = search_fresh_sources("latest AI news", limit=1)
-
-        assert len(results) == 1
-        assert results[0]["title"] == "AI News"
-        assert results[0]["url"] == "https://example.com/ai"
-        assert results[0]["description"].startswith("2026-03-17")
-        mock_search.assert_called_once()

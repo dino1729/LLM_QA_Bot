@@ -193,84 +193,44 @@ Here is a famous quote from Steve Jobs:
 
 
 class TestLessonGeneration:
-    """Tests for lesson generation functionality"""
-    
+    """Tests for lesson generation (production path: lesson_utils.generate_lesson_response)."""
+
+    _VALID = """[KEY INSIGHT]
+Effective communication is the cornerstone of leadership; clarity and empathy move people further than authority.
+
+[HISTORICAL]
+Before major battles Alexander the Great addressed his troops directly, sharing their hardships and articulating a clear vision of victory.
+
+[APPLICATION]
+Be clear and concise, listen actively, and always connect the task at hand to the larger mission."""
+
+    def _run(self, response):
+        from helper_functions.lesson_utils import generate_lesson_response
+
+        with patch('helper_functions.lesson_utils.get_client') as mock_client:
+            mock_instance = MagicMock()
+            mock_instance.chat_completion.return_value = response
+            mock_client.return_value = mock_instance
+            return generate_lesson_response("Topic: Communication", "litellm", model_tier="smart")
+
     def test_lesson_with_valid_response(self):
-        """Test lesson extraction from valid LLM response"""
-        from year_progress_and_news_reporter_litellm import generate_lesson_response
-        
-        mock_response = """Effective communication is the cornerstone of leadership. Throughout history, great leaders have understood that clarity and empathy in communication can move nations.
+        result = self._run(self._VALID)
+        assert result.startswith("[KEY INSIGHT]")
+        assert "communication" in result.lower()
 
-Consider Alexander the Great, who before every major battle would address his troops directly, sharing in their hardships and articulating a clear vision of victory. This personal connection motivated soldiers to achieve seemingly impossible feats.
-
-For modern engineers and leaders, this translates to several practical principles: be clear and concise, listen actively, and always connect the task at hand to the larger mission."""
-        
-        with patch('year_progress_and_news_reporter_litellm.get_client') as mock_client:
-            mock_instance = MagicMock()
-            mock_instance.chat_completion.return_value = mock_response
-            mock_client.return_value = mock_instance
-            
-            result = generate_lesson_response("How to communicate effectively?")
-            
-            assert result is not None
-            assert len(result) > 200
-            assert "communication" in result.lower()
-    
     def test_lesson_cleans_reasoning_artifacts(self):
-        """Test that lesson generation removes reasoning artifacts"""
-        from year_progress_and_news_reporter_litellm import generate_lesson_response
-        
-        mock_response = """The user wants to learn about productivity.
+        result = self._run("The user wants to learn about communication.\n\nLet me provide a lesson:\n\n" + self._VALID)
+        assert not result.lower().startswith("the user")
+        assert "Let me provide" not in result
+        assert "Alexander the Great" in result
 
-Let me provide a comprehensive lesson:
-
-Productivity is fundamentally about managing energy, not just time. Ancient Stoic philosophers like Marcus Aurelius practiced daily reflection and intentional work scheduling, understanding that sustained excellence requires both focused effort and deliberate rest.
-
-In modern application, this means structuring your day around your natural energy cycles, protecting deep work time, and building systems that reduce decision fatigue."""
-        
-        with patch('year_progress_and_news_reporter_litellm.get_client') as mock_client:
-            mock_instance = MagicMock()
-            mock_instance.chat_completion.return_value = mock_response
-            mock_client.return_value = mock_instance
-            
-            result = generate_lesson_response("How to be productive?")
-            
-            assert result is not None
-            # Should NOT start with reasoning artifacts
-            assert not result.lower().startswith("the user")
-            assert not result.lower().startswith("let me")
-            # Should contain actual content
-            assert "Productivity" in result or "energy" in result
-    
     def test_lesson_fallback_on_empty_response(self):
-        """Test fallback lesson when LLM returns empty"""
-        from year_progress_and_news_reporter_litellm import generate_lesson_response
-        
-        with patch('year_progress_and_news_reporter_litellm.get_client') as mock_client:
-            mock_instance = MagicMock()
-            mock_instance.chat_completion.return_value = ""
-            mock_client.return_value = mock_instance
-            
-            result = generate_lesson_response("Any topic")
-            
-            # Should return fallback lesson
-            assert result is not None
-            assert len(result) > 200
-    
+        from helper_functions.lesson_utils import _get_fallback_lesson
+        assert self._run("") == _get_fallback_lesson("Communication")
+
     def test_lesson_fallback_on_short_response(self):
-        """Test fallback lesson when LLM returns very short response"""
-        from year_progress_and_news_reporter_litellm import generate_lesson_response
-        
-        with patch('year_progress_and_news_reporter_litellm.get_client') as mock_client:
-            mock_instance = MagicMock()
-            mock_instance.chat_completion.return_value = "Short response."
-            mock_client.return_value = mock_instance
-            
-            result = generate_lesson_response("Any topic")
-            
-            # Should return fallback lesson since response is too short
-            assert result is not None
-            assert len(result) > 200
+        from helper_functions.lesson_utils import _get_fallback_lesson
+        assert self._run("Short response.") == _get_fallback_lesson("Communication")
 
 
 class TestFallbackContent:
@@ -278,7 +238,7 @@ class TestFallbackContent:
     
     def test_fallback_quote_has_quotes(self):
         """Test that fallback quotes are properly formatted"""
-        from year_progress_and_news_reporter_litellm import _get_fallback_quote
+        from helper_functions.quote_utils import _get_fallback_quote
         
         personalities = ["Steve Jobs", "Albert Einstein", "Unknown Person"]
         
@@ -290,7 +250,7 @@ class TestFallbackContent:
     
     def test_fallback_lesson_is_substantial(self):
         """Test that fallback lesson has meaningful content"""
-        from year_progress_and_news_reporter_litellm import _get_fallback_lesson
+        from helper_functions.lesson_utils import _get_fallback_lesson
         
         lesson = _get_fallback_lesson()
         

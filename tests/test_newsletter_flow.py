@@ -6,31 +6,31 @@ Simulates the complete process without calling actual APIs
 Updated for JSON-backed newsletter pipeline.
 """
 
-from datetime import datetime
 import sys
 import os
 import json
-from pathlib import Path
 
 # Add parent directory to path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from year_progress_and_news_reporter_litellm import (
-    generate_html_news_template,
-    format_news_section,
+from helper_functions.progress_bundle import (
     save_to_output_dir,
+    build_daily_bundle,
+    load_bundle_json,
+)
+from helper_functions.newsletter_parsing import (
     parse_newsletter_text_to_sections,
     generate_fallback_newsletter_sections,
-    generate_newsletter_sections,
+)
+from helper_functions.html_templates import (
     format_news_items_html,
     render_newsletter_html_from_bundle,
     render_year_progress_html_from_bundle,
-    build_daily_bundle,
-    write_bundle_json,
-    load_bundle_json,
-    parse_lesson_to_dict,
-    OUTPUT_DIR
 )
+from helper_functions.lesson_utils import (
+    parse_lesson_to_dict,
+)
+from year_progress_and_news_reporter_litellm import OUTPUT_DIR
 
 
 def test_complete_newsletter_flow():
@@ -86,7 +86,7 @@ def test_complete_newsletter_flow():
     # Note: In real usage, generate_newsletter_sections would call the LLM
     # Here we test the fallback path
     fallback_sections = generate_fallback_newsletter_sections()
-    print(f"   ✓ Fallback sections generated")
+    print("   ✓ Fallback sections generated")
     print(f"   Tech: {len(fallback_sections['tech'])} items")
     print(f"   Financial: {len(fallback_sections['financial'])} items")
     print(f"   India: {len(fallback_sections['india'])} items")
@@ -119,7 +119,7 @@ def test_complete_newsletter_flow():
         voicebot_script="This is a test voicebot script for flow testing."
     )
     
-    print(f"   ✓ Bundle created")
+    print("   ✓ Bundle created")
     print(f"   Schema version: {bundle['meta']['schema_version']}")
     print(f"   Date: {bundle['meta']['date_formatted']}")
     
@@ -179,9 +179,9 @@ def test_complete_newsletter_flow():
     print("  - Bundle loading: ✓ Working")
     
     print(f"\nGenerated files in {OUTPUT_DIR}:")
-    print(f"  - test_flow_progress.html")
-    print(f"  - test_flow_newsletter.html")
-    print(f"  - test_flow_bundle.json")
+    print("  - test_flow_progress.html")
+    print("  - test_flow_newsletter.html")
+    print("  - test_flow_bundle.json")
     
     print("\n💡 To test the full pipeline:")
     print("   python year_progress_and_news_reporter_litellm.py")
@@ -210,17 +210,21 @@ def test_legacy_compatibility():
 - [Times of India] Infrastructure news | Date: 12/11/2025 | Commentary: Development update
 """
     
-    print("\n1. Testing legacy HTML generation...")
-    legacy_html = generate_html_news_template(sample_newsletter)
+    print("\n1. Rendering parsed legacy text through the production bundle renderer...")
+    legacy_sections = parse_newsletter_text_to_sections(sample_newsletter)
+    legacy_bundle = build_daily_bundle(
+        1, 0.1, 364, 52.0, 99.7,
+        {"temp_c": 5, "status": "clear", "location": "X", "forecast": {}},
+        "q", "a", {"topic": "t", "key_insight": "k"},
+        {}, legacy_sections, "",
+    )
+    legacy_html = render_newsletter_html_from_bundle(legacy_bundle)
     assert len(legacy_html) > 1000
-    assert "Daily Briefing" in legacy_html
-    print(f"   ✓ Legacy HTML generated: {len(legacy_html)} chars")
-    
-    print("\n2. Testing legacy section formatting...")
-    tech_section = format_news_section(sample_newsletter, "Tech News Update")
-    assert "AI breakthrough" in tech_section or "news-item" in tech_section
-    print(f"   ✓ Tech section formatted: {len(tech_section)} chars")
-    
+    assert "AI breakthrough announced" in legacy_html
+    tech_html = format_news_items_html(legacy_sections["tech"])
+    assert "AI breakthrough" in tech_html
+    print(f"   OK legacy text rendered: {len(legacy_html)} chars")
+
     print("\n3. Testing text-to-sections parsing...")
     sections = parse_newsletter_text_to_sections(sample_newsletter)
     assert len(sections['tech']) >= 1

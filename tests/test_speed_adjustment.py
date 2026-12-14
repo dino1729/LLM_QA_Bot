@@ -35,7 +35,7 @@ speeds = [
     (1.5, "50% faster"),
 ]
 
-print(f"\nGenerating audio at different speeds...")
+print("\nGenerating audio at different speeds...")
 print(f"Text length: {len(test_text)} characters\n")
 
 for speed, description in speeds:
@@ -58,7 +58,7 @@ for speed, description in speeds:
         actual_duration = len(audio) / sr
         print(f"  ✓ Generated: {actual_duration:.1f}s")
     else:
-        print(f"  ✗ Failed")
+        print("  ✗ Failed")
 
 print("\n" + "=" * 80)
 print("✓ SPEED TEST COMPLETE!")

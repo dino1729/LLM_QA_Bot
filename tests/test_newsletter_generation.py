@@ -6,30 +6,28 @@ Tests the newsletter formatting and HTML generation without running full news fe
 Updated for JSON-backed newsletter pipeline.
 """
 
-from datetime import datetime
 import sys
 import os
 import json
-from pathlib import Path
 
 # Add parent directory to path to import modules
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from year_progress_and_news_reporter_litellm import (
-    generate_html_news_template,
-    format_news_section,
-    save_to_output_dir,
+from helper_functions.progress_bundle import (
+    build_daily_bundle,
+)
+from helper_functions.newsletter_parsing import (
     parse_newsletter_text_to_sections,
     parse_newsletter_item,
     generate_fallback_newsletter_sections,
-    format_news_items_html,
-    render_newsletter_html_from_bundle,
-    build_daily_bundle,
-    write_bundle_json,
-    load_bundle_json,
-    parse_lesson_to_dict,
-    OUTPUT_DIR
 )
+from helper_functions.html_templates import (
+    format_news_items_html,
+)
+from helper_functions.lesson_utils import (
+    parse_lesson_to_dict,
+)
+from year_progress_and_news_reporter_litellm import OUTPUT_DIR
 
 
 class _StubClient:
@@ -107,24 +105,7 @@ def test_newsletter_parsing():
     print("\n1. Testing newsletter content generation...")
     print(f"✓ Sample newsletter created: {len(sample_newsletter)} characters")
     
-    print("\n2. Testing HTML generation (legacy text-based)...")
-    html_output = generate_html_news_template(sample_newsletter)
-    print(f"✓ HTML generated: {len(html_output)} characters")
-    
-    print("\n3. Testing individual section parsing (legacy)...")
-    sections = [
-        ("Tech News Update", "Technology"),
-        ("Financial Markets News Update", "Financial Markets"),
-        ("India News Update", "India News")
-    ]
-    
-    for section_title, display_name in sections:
-        formatted = format_news_section(sample_newsletter, section_title)
-        has_content = "No updates available" not in formatted
-        status = "✓" if has_content else "✗"
-        print(f"{status} {display_name}: {'Found content' if has_content else 'No content found'}")
-    
-    print("\n4. Testing structured newsletter parsing...")
+    print("\n2. Testing structured newsletter parsing...")
     parsed_sections = parse_newsletter_text_to_sections(sample_newsletter)
     print(f"✓ Parsed tech items: {len(parsed_sections['tech'])}")
     print(f"✓ Parsed financial items: {len(parsed_sections['financial'])}")
@@ -208,7 +189,7 @@ def test_bundle_creation():
     newsletter_html = None
     
     try:
-        from year_progress_and_news_reporter_litellm import render_year_progress_html_from_bundle, render_newsletter_html_from_bundle
+        from helper_functions.html_templates import render_year_progress_html_from_bundle, render_newsletter_html_from_bundle
         
         progress_html = render_year_progress_html_from_bundle(bundle)
         print(f"✓ Progress HTML rendered: {len(progress_html)} characters")
@@ -309,6 +290,96 @@ def test_news_item_parsing():
     print("="*80)
     
     return True
+
+
+
+class _RaisingClient:
+    def chat_completion(self, **kwargs):
+        raise ConnectionError("LiteLLM proxy unreachable")
+
+
+_PROGRESS_PROMPT = """Create a spoken year progress announcement that covers ALL of the following:
+
+YEAR PROGRESS:
+- Days completed: 348 out of 365
+- Days remaining: 17
+- Percent complete: 95.3%
+
+CURRENT WEATHER:
+- Location: Portland
+- Temperature: 4\u00b0C
+- Conditions: light rain
+
+INSPIRATIONAL QUOTE:
+"Self-reliance is the only road to true freedom." - Ralph Waldo Emerson
+
+DAILY LESSON - Topic: Focus
+Key Insight: Attention compounds.
+"""
+
+
+def test_generate_gpt_response_falls_back_when_llm_raises(monkeypatch):
+    """Regression: a LiteLLM outage must not crash the run; use the deterministic script."""
+    from helper_functions import newsletter_generation as ng
+
+    monkeypatch.setattr(ng, "get_client", lambda **kwargs: _RaisingClient())
+
+    result = ng.generate_gpt_response(_PROGRESS_PROMPT, "litellm", "fast")
+
+    assert "Dinesh" in result
+    assert "348" in result
+    assert "Attention compounds." in result
+
+
+def test_generate_gpt_response_falls_back_when_client_creation_raises(monkeypatch):
+    from helper_functions import newsletter_generation as ng
+
+    def boom(**kwargs):
+        raise RuntimeError("bad config")
+
+    monkeypatch.setattr(ng, "get_client", boom)
+    assert "Dinesh" in ng.generate_gpt_response(_PROGRESS_PROMPT, "litellm", "fast")
+
+
+def test_progress_fallback_keeps_hyphenated_quote_words():
+    """Regression: the quote/author split must not happen on the hyphen in 'Self-reliance'."""
+    from helper_functions.newsletter_generation import _build_progress_script_fallback
+
+    result = _build_progress_script_fallback(_PROGRESS_PROMPT)
+
+    assert "quote from Ralph Waldo Emerson is: Self-reliance is the only road to true freedom." in result
+
+
+def test_progress_fallback_accepts_en_and_em_dash_author_separator():
+    from helper_functions.newsletter_generation import _build_progress_script_fallback
+
+    for dash in ("\u2013", "\u2014"):
+        prompt = _PROGRESS_PROMPT.replace('" - Ralph', f'" {dash} Ralph')
+        result = _build_progress_script_fallback(prompt)
+        assert "quote from Ralph Waldo Emerson is: Self-reliance" in result
+
+
+def test_generate_newsletter_sections_falls_back_per_section(monkeypatch):
+    """Regression: one empty section must not throw away the other parsed sections."""
+    from helper_functions import newsletter_generation as ng
+
+    text = """## Tech News Update:
+- [Reuters] Chip launch | Date: 12/14/2026 | https://example.com/chip | Commentary: Big deal
+
+## Financial Markets News Update:
+- [Bloomberg] Rates hold | Date: 12/14/2026 | Commentary: Expected
+
+## India News Update:
+(nothing parsed here)
+"""
+    monkeypatch.setattr(ng, "generate_gpt_response_newsletter", lambda *a, **k: text)
+
+    sections = ng.generate_newsletter_sections("t", "f", "i", "litellm", "fast")
+    fallback = generate_fallback_newsletter_sections()
+
+    assert sections["tech"][0]["headline"].startswith("Chip launch")
+    assert sections["financial"][0]["headline"].startswith("Rates hold")
+    assert sections["india"] == fallback["india"]
 
 
 if __name__ == "__main__":

@@ -1,8 +1,7 @@
 """
 Tests for weather_utils.py - Weather information retrieval
 """
-import pytest
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import Mock, patch
 from helper_functions import weather_utils
 
 
@@ -246,7 +245,6 @@ class TestGetWeatherForecast:
     
     def _create_mock_3h_forecast(self, temp, status, ref_time, pop=0.0):
         """Helper to create a mock 3-hour forecast interval object"""
-        from datetime import datetime
         mock_fc = Mock()
         mock_fc.temperature.return_value = {"temp": temp}
         mock_fc.detailed_status = status
@@ -311,7 +309,7 @@ class TestGetWeatherForecast:
     @patch('helper_functions.weather_utils.OWM')
     def test_get_weather_forecast_includes_precip_probability(self, mock_owm, mock_datetime):
         """Test that forecast includes precipitation probability when significant"""
-        from datetime import datetime, timedelta
+        from datetime import datetime
         
         today = datetime(2025, 12, 28)
         mock_datetime.now.return_value = today
@@ -478,3 +476,39 @@ class TestGetWeatherForecast:
         
         # Verify forecast_at_id was called with the configured city ID
         mock_weather_mgr.forecast_at_id.assert_called_once_with(5743413, '3h')
+
+
+class TestForecastLocalDate:
+    """Regression: UTC-aware forecast times must be bucketed by local date."""
+
+    def _fc(self, ref_time, utc_offset=None, temp=10.0):
+        fc = Mock()
+        fc.reference_time.return_value = ref_time
+        fc.utc_offset = utc_offset
+        fc.temperature.return_value = {"temp": temp}
+        fc.detailed_status = "clear"
+        fc.precipitation_probability = 0.0
+        fc.wind.return_value = {"speed": 1.0}
+        return fc
+
+    def test_utc_evening_interval_counts_as_previous_local_day(self):
+        from datetime import date, datetime, timezone
+        # 02:00 UTC on Dec 29 is 18:00 PST on Dec 28.
+        fc = self._fc(datetime(2025, 12, 29, 2, 0, tzinfo=timezone.utc), utc_offset=-8 * 3600)
+
+        assert weather_utils._forecast_local_date(fc) == date(2025, 12, 28)
+        assert weather_utils._aggregate_daily_from_3h_forecasts([fc], date(2025, 12, 28)) is not None
+        assert weather_utils._aggregate_daily_from_3h_forecasts([fc], date(2025, 12, 29)) is None
+
+    def test_without_city_offset_uses_host_local_timezone(self):
+        from datetime import datetime, timezone
+        aware = datetime(2025, 12, 29, 2, 0, tzinfo=timezone.utc)
+        fc = self._fc(aware)
+        fc.utc_offset = None
+
+        assert weather_utils._forecast_local_date(fc) == aware.astimezone().date()
+
+    def test_naive_datetime_is_treated_as_local(self):
+        from datetime import date, datetime
+        fc = self._fc(datetime(2025, 12, 28, 23, 0))
+        assert weather_utils._forecast_local_date(fc) == date(2025, 12, 28)

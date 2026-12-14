@@ -44,20 +44,21 @@ def send_email(subject, message, is_html=False, skip_send=False) -> bool:
 
     try:
         logger.info("Connecting to Yahoo SMTP server...")
-        server = smtplib.SMTP("smtp.mail.yahoo.com", 587, timeout=30)
-        server.set_debuglevel(0)
+        # Context manager guarantees the connection is closed even when
+        # starttls/login/sendmail raises.
+        with smtplib.SMTP("smtp.mail.yahoo.com", 587, timeout=30) as server:
+            server.set_debuglevel(0)
 
-        logger.info("Starting TLS...")
-        server.starttls()
+            logger.info("Starting TLS...")
+            server.starttls()
 
-        logger.info("Logging in as %s...", sender_email)
-        server.login(sender_email, password)
+            logger.info("Logging in as %s...", sender_email)
+            server.login(sender_email, password)
 
-        logger.info("Sending email to %s...", receiver_email)
-        text = email_message.as_string()
-        server.sendmail(sender_email, receiver_email, text)
+            logger.info("Sending email to %s...", receiver_email)
+            text = email_message.as_string()
+            server.sendmail(sender_email, receiver_email, text)
 
-        server.quit()
         logger.info("Email sent successfully: %s", subject)
         print(f"✓ Email sent: {subject} → {receiver_email}")
         return True
