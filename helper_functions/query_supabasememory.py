@@ -3,18 +3,18 @@ try:
 except ImportError:
     supabase = None
 from config import config
+from helper_functions.llm_client import get_client
 from openai import AzureOpenAI as OpenAIAzure
 import argparse
 from typing import AsyncIterator, List, Tuple, Union, Dict, Optional
 import asyncio
 import random
 
-# Initialize OpenAI and Supabase clients
+# Embeddings stay on the Azure deployment on purpose: the vectors stored in the
+# Supabase mp_search table were created with it, and query vectors must come
+# from the same model and dimension. Chat calls go through get_client().
 azure_api_key = config.azure_api_key
 azure_api_base = config.azure_api_base
-
-azure_chatapi_version = config.azure_chatapi_version
-azure_gpt4_deploymentid = config.azure_gpt4_deploymentid
 
 azure_embedding_version = config.azure_embeddingapi_version
 azure_embedding_deploymentid = config.azure_embedding_deploymentid
@@ -22,13 +22,10 @@ azure_embedding_deploymentid = config.azure_embedding_deploymentid
 supabase_service_role_key = config.supabase_service_role_key
 public_supabase_url = config.public_supabase_url
 
-supabase_service_role_key = config.supabase_service_role_key
-public_supabase_url = config.public_supabase_url
-
 # List of topics
 topics = ["How can I be more productive?", "How to improve my communication skills?", "How to be a better leader?", "How are electric vehicles less harmful to the environment?", "How can I think clearly in adverse scenarios?", "What are the tenets of effective office politics?", "How to be more creative?", "How to improve my problem-solving skills?", "How to be more confident?", "How to be more empathetic?", "What can I learn from Boyd, the fighter pilot who changed the art of war?", "How can I seek the mentorship I want from key influential people", "How can I communicate more effectively?", "Give me suggestions to reduce using filler words when communicating highly technical topics?"]
 
-syspromptmessage = f"""
+syspromptmessage = """
     You are EDITH, or "Even Dead, I'm The Hero," a world-class AI assistant that is designed by Tony Stark to be a powerful tool for whoever controls it. You help Dinesh in various tasks. In this scenario, you are helping Dinesh recall important concepts he learned and put them in a memory palace aka, his second brain. You will be given a topic along with the semantic search results from the memory palace. You need to generate a summary or lesson learned based on the search results. You have to praise Dinesh for his efforts and encourage him to continue learning. You can also provide additional information or tips to help him understand the topic better. You are not a replacement for human intelligence, but a tool to enhance Dinesh's intelligence. You are here to help Dinesh succeed in his learning journey. You are a positive and encouraging presence in his life. You are here to support him in his quest for knowledge and growth. You are EDITH, and you are here to help Dinesh succeed. Dinesh wants to master the best of what other people have already figured out.
     
     Additionally, for each topic, provide one historical anecdote that can go back up to 10,000 years ago when human civilization started. The lesson can include a key event, discovery, mistake, and teaching from various cultures and civilizations throughout history. This will help Dinesh gain a deeper understanding of the topic by learning from the past since if one does not know history, one thinks short term; if one knows history, one thinks medium and long term..
@@ -55,13 +52,16 @@ def generate_embeddings(text, model=azure_embedding_deploymentid):
     )    
     return client.embeddings.create(input = [text], model=model).data[0].embedding
 
-def enhance_query_with_llm(userquery: str) -> str:
-    """Use Azure OpenAI to expand and clarify the user query for better semantic search."""
-    client = OpenAIAzure(
-        api_key=azure_api_key,
-        azure_endpoint=azure_api_base,
-        api_version=azure_chatapi_version,
+def _get_chat_client():
+    """Unified chat client for query rewriting and lesson synthesis."""
+    return get_client(
+        provider=getattr(config, "supabase_memory_provider", None) or "litellm",
+        model_tier=getattr(config, "supabase_memory_tier", None) or "smart",
     )
+
+
+def enhance_query_with_llm(userquery: str) -> str:
+    """Expand and clarify the user query for better semantic search."""
     system_message = (
         "You are an expert at rephrasing and expanding user queries to maximize semantic search recall. "
         "Given a short or ambiguous user query, rewrite it as a detailed, explicit, and verbose description, "
@@ -72,14 +72,12 @@ def enhance_query_with_llm(userquery: str) -> str:
         {"role": "system", "content": system_message},
         {"role": "user", "content": userquery}
     ]
-    response = client.chat.completions.create(
-        model=azure_gpt4_deploymentid,
+    improved_query = _get_chat_client().chat_completion(
         messages=messages,
         max_tokens=128,
         temperature=0.3
     )
-    improved_query = response.choices[0].message.content.strip()
-    return improved_query
+    return (improved_query or "").strip() or userquery
 
 # Add a debug flag to the function signature and use it to control debug printing
 async def query_memorypalace_stream(
@@ -152,7 +150,7 @@ async def query_memorypalace_stream(
                         f"User: {user}\nAssistant: {assistant}"
                         for user, assistant in chat_history
                     )
-            except (IndexError, KeyError, AttributeError) as e:
+            except (IndexError, KeyError, AttributeError):
                 history_text = ""
 
         # Format retrieved chunks for LLM with similarity index
@@ -174,12 +172,6 @@ async def query_memorypalace_stream(
             print(prompt)
             print("\n--- END DEBUG ---\n")
 
-        # Initialize Azure OpenAI client
-        client = OpenAIAzure(
-            api_key=azure_api_key,
-            azure_endpoint=azure_api_base,
-            api_version=azure_chatapi_version,
-        )
         # Set up the messages
         messages = [
             {
@@ -191,21 +183,15 @@ async def query_memorypalace_stream(
                 "content": prompt
             }
         ]
-        # Create the completion with streaming
-        gpt_response = client.chat.completions.create(
-            model=azure_gpt4_deploymentid,
+        # Stream the completion through the unified client
+        accumulated_response = ""
+        for text in _get_chat_client().stream_chat_completion(
             messages=messages,
             max_tokens=1024,
             temperature=0.4,
-            stream=True
-        )
-        accumulated_response = ""
-        for chunk in gpt_response:
-            if chunk.choices:
-                delta = chunk.choices[0].delta
-                if delta.content:
-                    accumulated_response += delta.content
-                    yield accumulated_response
+        ):
+            accumulated_response += text
+            yield accumulated_response
     except Exception as e:
         print(f"Encountered an error: {e}")
         yield f"I apologize, but I encountered an error while processing your request. Please try again. Error: {str(e)}"

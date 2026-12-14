@@ -1,14 +1,11 @@
 """
 Internet-connected chatbot backed by LiteLLM Perplexity search.
 """
-from config import config
-from helper_functions.chat_generation import generate_chat
-from helper_functions.web_researcher import conduct_web_research, extract_page_content, search_web_sources
+import re
 
-try:
-    from newspaper import Article
-except ImportError:
-    Article = None
+from config import config
+from helper_functions.chat_generation import generate_chat, normalize_model_name
+from helper_functions.web_researcher import search_web_sources
 
 temperature = config.temperature
 max_tokens = config.max_tokens
@@ -58,50 +55,11 @@ QUESTION_STARTERS = (
     "look up ",
 )
 
-LEGACY_MODEL_TOKENS = {
-    "LITELLM",
-    "LITELLM_FAST",
-    "LITELLM_SMART",
-    "LITELLM_STRATEGIC",
-    "OLLAMA",
-    "OLLAMA_FAST",
-    "OLLAMA_SMART",
-    "OLLAMA_STRATEGIC",
-    "GEMINI",
-    "GEMINI_THINKING",
-    "GROQ",
-    "GROQ_LLAMA",
-    "GROQ_MIXTRAL",
-}
 
 
 def get_weather_data(query: str) -> str:
     """Weather support is currently disabled in this chat surface."""
     return "Weather data functionality is currently disabled. Please use web research or a weather provider integration for weather information."
-
-
-def text_extractor(url: str, debug: bool = False):
-    """
-    Extract text from a URL using direct page extraction with a newspaper3k fallback.
-    """
-    content = extract_page_content(url)
-    if content:
-        return content
-
-    if Article is None:
-        if debug:
-            print("newspaper3k not installed.")
-        return None
-
-    try:
-        article = Article(url)
-        article.download()
-        article.parse()
-        return article.text or None
-    except Exception as e:
-        if debug:
-            print(f"Failed to extract article from {url}: {e}")
-        return None
 
 
 def get_news_results(query: str, num: int = 5, provider: str = "litellm", model_name: str | None = None) -> str:
@@ -119,6 +77,21 @@ def get_web_results(query: str, num: int = 5, provider: str = "litellm", model_n
     return format_quick_web_context(query, sources)
 
 
+def _build_search_trigger_pattern(terms) -> re.Pattern | None:
+    """Compile a whole-word matcher so "top" does not match "stop" or "laptop".
+
+    A trailing "s" is allowed so plurals such as "updates" still match.
+    """
+    cleaned = [str(term).strip().lower() for term in terms if str(term).strip()]
+    if not cleaned:
+        return None
+    alternatives = "|".join(re.escape(term) for term in sorted(set(cleaned), key=len, reverse=True))
+    return re.compile(rf"\b(?:{alternatives})s?\b")
+
+
+_SEARCH_TRIGGER_PATTERN = _build_search_trigger_pattern(list(keywords or []) + ["search", "news"])
+
+
 def query_requires_web_search(query: str) -> bool:
     query_lower = query.lower().strip()
     if not query_lower:
@@ -127,17 +100,16 @@ def query_requires_web_search(query: str) -> bool:
     if query_lower in NO_SEARCH_EXACT_QUERIES:
         return False
 
-    if any(keyword in query_lower for keyword in keywords):
-        return True
-
-    if "search" in query_lower or "news" in query_lower:
-        return True
+    # Creative/rewrite requests never need search, even when they mention
+    # a keyword ("write a summary of the latest ..."), so check these first.
+    if query_lower.startswith(NO_SEARCH_STARTERS):
+        return False
 
     if _is_simple_math_query(query_lower):
         return False
 
-    if query_lower.startswith(NO_SEARCH_STARTERS):
-        return False
+    if _SEARCH_TRIGGER_PATTERN and _SEARCH_TRIGGER_PATTERN.search(query_lower):
+        return True
 
     return query_lower.startswith(QUESTION_STARTERS) or query_lower.endswith("?")
 
@@ -224,20 +196,8 @@ def normalize_internet_model_name(model_name: str | None) -> str:
         tier = (getattr(config, "default_internet_chat_tier", "smart") or "smart").upper()
         return f"{provider}_{tier}"
 
-    model_name = model_name.strip()
-    upper_model_name = model_name.upper()
-
-    if upper_model_name.startswith("LITELLM:"):
-        return f"LITELLM:{model_name.split(':', 1)[1]}"
-    if upper_model_name.startswith("OLLAMA:"):
-        return f"OLLAMA:{model_name.split(':', 1)[1]}"
-    if upper_model_name in LEGACY_MODEL_TOKENS:
-        return upper_model_name
-
-    provider = (getattr(config, "default_internet_chat_provider", "litellm") or "litellm").upper()
-    if provider == "OLLAMA":
-        return f"OLLAMA:{model_name}"
-    return f"LITELLM:{model_name}"
+    provider = getattr(config, "default_internet_chat_provider", "litellm") or "litellm"
+    return normalize_model_name(model_name, default_provider=provider)
 
 
 def _build_conversation(history, query: str):
@@ -315,14 +275,3 @@ def internet_connected_chatbot(query, history, model_name, max_tokens, temperatu
 
     return assistant_reply
 
-
-def research_web(query: str, provider: str = "litellm", model_name: str | None = None, max_sources: int = 5) -> str:
-    """
-    Conduct web research using LiteLLM Perplexity search and LLM synthesis.
-    """
-    try:
-        report = conduct_web_research(query, provider=provider, model_name=model_name, max_sources=max_sources)
-        return report if report else "Research failed to complete. Please check your configuration."
-    except Exception as e:
-        print(f"Error in web researcher: {str(e)}")
-        return f"Error conducting research: {str(e)}. Please check your Perplexity search endpoint and LLM configuration."

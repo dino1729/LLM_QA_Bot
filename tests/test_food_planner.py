@@ -1,5 +1,4 @@
-import pytest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 from helper_functions import food_planner
 
 class TestCravingSatisfier:
@@ -51,11 +50,33 @@ class TestCravingSatisfier:
         """Test with default model"""
         mock_generate_chat.return_value = "Restaurant list"
         
-        result = food_planner.craving_satisfier("Boston", "seafood")
-        
-        # Verify default model is used
+        with patch('helper_functions.food_planner.config.default_cravings_model_name', None):
+            food_planner.craving_satisfier("Boston", "seafood")
+
+        # With no config default, fall back to the smart tier
         _, kwargs = mock_generate_chat.call_args
         assert kwargs["model_name"] == "LITELLM_SMART"
+
+    @patch('helper_functions.food_planner.generate_chat')
+    def test_default_model_comes_from_config_and_is_normalized(self, mock_generate_chat):
+        """A bare config default like "test-bare-model" becomes LITELLM:test-bare-model"""
+        mock_generate_chat.return_value = "Result"
+
+        with patch('helper_functions.food_planner.config.default_cravings_model_name', "test-bare-model"):
+            food_planner.craving_satisfier("Boston", "seafood")
+
+        _, kwargs = mock_generate_chat.call_args
+        assert kwargs["model_name"] == "LITELLM:test-bare-model"
+
+    @patch('helper_functions.food_planner.generate_chat')
+    def test_bare_model_argument_is_normalized(self, mock_generate_chat):
+        """A bare model passed in by the API is prefixed so generate_chat accepts it"""
+        mock_generate_chat.return_value = "Result"
+
+        food_planner.craving_satisfier("Boston", "seafood", "test-bare-model")
+
+        _, kwargs = mock_generate_chat.call_args
+        assert kwargs["model_name"] == "LITELLM:test-bare-model"
 
     @patch('helper_functions.food_planner.generate_chat')
     def test_craving_satisfier_custom_model(self, mock_generate_chat):

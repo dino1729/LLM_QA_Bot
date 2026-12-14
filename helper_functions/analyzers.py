@@ -3,6 +3,7 @@ Content Analyzers for Files, Videos, Articles, and Media
 Uses unified LLM client with simple vector store (no LlamaIndex dependency)
 """
 from config import config
+from helper_functions.chat_generation import parse_model_name
 from helper_functions.llm_client import get_client
 from helper_functions.vector_store import (
     SimpleVectorStore, Document, chunk_text, read_documents_from_directory
@@ -11,7 +12,9 @@ import os
 import shutil
 import re
 import ast
+from functools import lru_cache
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlparse
 import requests
 import logging
 import sys
@@ -39,12 +42,8 @@ try:
 except ImportError:
     ffmpeg_extract_audio = None
 
-try:
-    from newspaper import Article
-except ImportError:
-    Article = None
-
 logging.basicConfig(stream=sys.stdout, level=logging.CRITICAL)
+logger = logging.getLogger(__name__)
 logging.getLogger().addHandler(logging.StreamHandler(stream=sys.stdout))
 
 # Configuration
@@ -54,22 +53,27 @@ ques_template = config.ques_template
 
 temperature = config.temperature
 max_tokens = config.max_tokens
-model_name = config.model_name
-num_output = config.num_output
-max_chunk_overlap_ratio = config.max_chunk_overlap_ratio
-max_input_size = config.max_input_size
-context_window = config.context_window
-keywords = config.keywords
 
-# Set a flag for lite mode: Choose lite mode if you don't want to analyze videos without transcripts
-lite_mode = False
+# File types the document index can read as text.
+TEXT_DOCUMENT_EXTENSIONS = {"pdf", "txt", "docx", "md", "csv"}
+# Audio uploads are transcribed with Whisper before indexing.
+AUDIO_UPLOAD_EXTENSIONS = {"mp3", "m4a", "wav"}
+SUPPORTED_UPLOAD_EXTENSIONS = TEXT_DOCUMENT_EXTENSIONS | AUDIO_UPLOAD_EXTENSIONS
+
+# Tokens reserved for the prompt template and question on top of the document
+# context when sizing full-context requests.
+_PROMPT_OVERHEAD_TOKENS = 1024
 
 # Lazy-initialized LLM client (avoids import-time side effects)
 _default_client = None
 
 
 def _get_default_client():
-    """Return the default LLM client, creating it on first use."""
+    """Return the default LLM client, creating it on first use.
+
+    This client also owns the embedding model for the document index, so both
+    build_index() and Document Q&A retrieval must embed through it.
+    """
     global _default_client
     if _default_client is None:
         _default_client = get_client(
@@ -78,8 +82,20 @@ def _get_default_client():
         )
     return _default_client
 
-example_qs = []
-summary = "No Summary available yet"
+
+def _get_chat_client(model_name=None):
+    """Return a chat client for the user-selected model, or the default client."""
+    if not model_name:
+        return _get_default_client()
+    provider, tier, actual_model = parse_model_name(model_name)
+    return get_client(provider=provider, model_tier=tier, model_name=actual_model)
+
+
+def _memory_model_name(model_name):
+    """Model selector used to pick the Memory Palace provider for a save."""
+    return model_name or getattr(config, "default_memory_model_name", None) or "LITELLM"
+
+
 example_queries = config.example_queries
 
 UPLOAD_FOLDER = config.UPLOAD_FOLDER
@@ -94,30 +110,64 @@ if not os.path.exists(VECTOR_FOLDER):
     os.makedirs(VECTOR_FOLDER)
 
 
-def clearallfiles():
-    """Clear all files in upload, vector, and summary folders."""
-    for folder in (UPLOAD_FOLDER, VECTOR_FOLDER, SUMMARY_FOLDER):
-        if not os.path.exists(folder):
-            continue
-        for root, dirs, files in os.walk(folder):
+def _remove_files_in(folder, recursive):
+    if not os.path.isdir(folder):
+        return
+    if recursive:
+        for root, _dirs, files in os.walk(folder):
             for file in files:
-                file_path = os.path.join(root, file)
-                os.remove(file_path)
+                os.remove(os.path.join(root, file))
+        return
+    for entry in os.listdir(folder):
+        path = os.path.join(folder, entry)
+        if os.path.isfile(path) or os.path.islink(path):
+            os.remove(path)
+
+
+def clearallfiles():
+    """Clear the files the analyzers own.
+
+    UPLOAD_FOLDER is shared with other features (for example Image Studio keeps
+    uploads in a subdirectory), so only its top-level files are removed. The
+    vector and summary folders belong to the analyzers and are cleared fully.
+    """
+    _remove_files_in(UPLOAD_FOLDER, recursive=False)
+    for folder in (VECTOR_FOLDER, SUMMARY_FOLDER):
+        _remove_files_in(folder, recursive=True)
+
+
+def _file_extension(file_name):
+    return os.path.splitext(str(file_name))[1].lstrip(".").lower()
 
 
 def fileformatvaliditycheck(files):
-    """Check if file formats are valid"""
-    for file in files:
-        file_name = file.name
-        ext = file_name.split(".")[-1].lower()
-        if ext not in ["pdf", "txt", "docx", "png", "jpg", "jpeg", "mp3"]:
-            return False
-    return True
+    """Check that every upload is a readable document or a transcribable audio file."""
+    return all(_file_extension(file.name) in SUPPORTED_UPLOAD_EXTENSIONS for file in files)
+
+
+def _read_text_documents():
+    """Read uploaded documents, skipping anything that is not a text document.
+
+    Binary leftovers (audio, video, images) must never be embedded as text.
+    """
+    documents = read_documents_from_directory(UPLOAD_FOLDER)
+    kept = []
+    for doc in documents:
+        file_name = (getattr(doc, "metadata", None) or {}).get("filename")
+        if file_name and _file_extension(file_name) not in TEXT_DOCUMENT_EXTENSIONS:
+            logging.getLogger(__name__).warning("Skipping non-text file in index build: %s", file_name)
+            continue
+        kept.append(doc)
+    return kept
 
 
 def build_index():
-    """Build vector index from uploaded documents using SimpleVectorStore"""
-    documents = read_documents_from_directory(UPLOAD_FOLDER)
+    """Build vector index from uploaded documents using SimpleVectorStore.
+
+    Embeddings always come from the default analyzers client so that queries
+    (see helper_functions.chat_stream) embed with the same model.
+    """
+    documents = _read_text_documents()
 
     # Chunk documents for vector search
     chunked_docs = []
@@ -148,12 +198,13 @@ def build_index():
         f.write(all_text)
 
 
-def summary_generator():
+def summary_generator(model_name=None):
     """Generate summary from indexed documents"""
     try:
         summary = ask_fromfullcontext(
             "Generate a concise, high-level executive summary of the input context.",
-            sum_template
+            sum_template,
+            model_name=model_name,
         ).lstrip('\n')
         print(f"Summary generated successfully, length: {len(summary) if summary else 0}")
     except Exception as e:
@@ -162,26 +213,64 @@ def summary_generator():
     return summary
 
 
-def example_generator():
+def _strip_code_fence(text):
+    """Remove a surrounding ``` or ```python fence, if present."""
+    match = re.match(r"^```(?:python|py)?\s*(.*?)\s*```$", text.strip(), re.DOTALL)
+    return match.group(1) if match else text
+
+
+def example_generator(model_name=None):
     """Generate example questions from indexed documents"""
     try:
         llmresponse = ask_fromfullcontext(
             "Generate upto 8 questions. Output must be a valid python literal formatted as a list of lists, where each inner list contains only one question in string format enclosed in double quotes and square braces. It must be compatible for postprocessing with ast.literal_eval",
-            eg_template
+            eg_template,
+            model_name=model_name,
         ).lstrip('\n')
 
-        # Check if the response is wrapped in a code block
-        if llmresponse.startswith("```python") and llmresponse.endswith("```"):
-            llmresponse = llmresponse.strip("```python").strip()
-
-        example_qs = ast.literal_eval(llmresponse.rstrip())
+        example_qs = ast.literal_eval(_strip_code_fence(llmresponse).strip())
     except Exception as e:
         print(f"Error occurred while generating examples: {str(e)}")
         example_qs = example_queries
     return example_qs
 
 
-def ask_fromfullcontext(question, fullcontext_template):
+@lru_cache(maxsize=1)
+def _get_token_encoder():
+    """Return a tiktoken encoder, or None when tiktoken is unavailable."""
+    try:
+        import tiktoken
+        return tiktoken.get_encoding("cl100k_base")
+    except Exception:
+        return None
+
+
+def _context_token_budget():
+    """Tokens available for document context after output and prompt overhead."""
+    try:
+        window = int(getattr(config, "llm_context_window", 128000) or 128000)
+    except (TypeError, ValueError):
+        window = 128000
+    try:
+        reserved_output = int(max_tokens or 0)
+    except (TypeError, ValueError):
+        reserved_output = 0
+    return max(window - reserved_output - _PROMPT_OVERHEAD_TOKENS, 1024)
+
+
+def truncate_to_token_budget(text, budget):
+    """Truncate text to at most ``budget`` tokens (about 4 chars/token without tiktoken)."""
+    encoder = _get_token_encoder()
+    if encoder is None:
+        max_chars = budget * 4
+        return text if len(text) <= max_chars else text[:max_chars]
+    tokens = encoder.encode(text, disallowed_special=())
+    if len(tokens) <= budget:
+        return text
+    return encoder.decode(tokens[:budget])
+
+
+def ask_fromfullcontext(question, fullcontext_template, model_name=None):
     """Query the full document context with a question using direct LLM call"""
     full_text_path = os.path.join(SUMMARY_FOLDER, "full_text.txt")
     if not os.path.exists(full_text_path):
@@ -190,15 +279,14 @@ def ask_fromfullcontext(question, fullcontext_template):
     with open(full_text_path, "r") as f:
         context = f.read()
 
-    # Truncate context to stay within model context limits
-    if max_input_size and len(context) > max_input_size:
-        context = context[:max_input_size]
+    # Keep the context inside the model window, leaving room for the answer
+    context = truncate_to_token_budget(context, _context_token_budget())
 
     # Format the prompt template with context and question
     prompt = fullcontext_template.format(context_str=context, query_str=question)
 
     # Direct LLM call instead of LlamaIndex query engine
-    response = _get_default_client().chat_completion(
+    response = _get_chat_client(model_name).chat_completion(
         messages=[{"role": "user", "content": prompt}],
         temperature=temperature,
         max_tokens=max_tokens
@@ -209,13 +297,32 @@ def ask_fromfullcontext(question, fullcontext_template):
 
 # ========== YouTube Video Analysis ==========
 
+_YOUTUBE_PATH_PREFIXES = ("shorts", "live", "embed", "v", "e")
+
+
 def extract_video_id(url):
-    """Extract video ID from YouTube URL"""
-    match = re.search(r"youtu\.be\/(.+)", url)
-    if match:
-        return match.group(1)
-    if "youtube.com" in url:
-        return url.split("v=")[1].split("&")[0]
+    """Extract the video ID from a YouTube URL; return the input when none is found.
+
+    Handles youtu.be/ID?si=..., youtube.com/watch?v=ID&..., and
+    youtube.com/{shorts,live,embed,v}/ID.
+    """
+    if not url:
+        return url
+    candidate = url.strip()
+    parsed = urlparse(candidate if "://" in candidate else f"https://{candidate}")
+    host = (parsed.hostname or "").lower()
+    path_parts = [part for part in parsed.path.split("/") if part]
+
+    if host == "youtu.be" or host.endswith(".youtu.be"):
+        return path_parts[0] if path_parts else url
+
+    if host == "youtube.com" or host.endswith(".youtube.com") or host.endswith("youtube-nocookie.com"):
+        video_ids = parse_qs(parsed.query).get("v")
+        if video_ids and video_ids[0]:
+            return video_ids[0]
+        if len(path_parts) >= 2 and path_parts[0] in _YOUTUBE_PATH_PREFIXES:
+            return path_parts[1]
+
     return url
 
 
@@ -259,31 +366,32 @@ def video_downloader(url):
         ydl.download([url])
 
 
-def process_video(url, memorize, lite_mode):
-    """Process YouTube video - extract transcript or download video"""
+def process_video(url, memorize, model_name=None):
+    """Process YouTube video - use the transcript, or download and transcribe the audio"""
     video_id = extract_video_id(url)
     video_title = get_video_title(url, video_id)
 
     if transcript_extractor(video_id):
         build_index()
-        summary = summary_generator()
-        example_queries = example_generator()
+        summary = summary_generator(model_name)
+        example_queries = example_generator(model_name)
         return "Youtube transcript downloaded and Index built successfully!", summary, example_queries, video_title
-    else:
-        if not lite_mode:
-            try:
-                video_downloader(url)
-                build_index()
-                summary = summary_generator()
-                example_queries = example_generator()
-                return "Youtube video downloaded and Index built successfully!", summary, example_queries, video_title
-            except Exception as e:
-                return f"Failed to download video: {str(e)}", None, None, video_title
-        else:
-            return "Youtube transcripts do not exist for this video!", None, None, None
+
+    try:
+        video_downloader(url)
+        # Index a Whisper transcript of the audio, never the video bytes.
+        transcribe_media_file("video.mp4", "video_transcript.txt")
+    except Exception as e:
+        _cleanup_media_files()
+        return f"Failed to download or transcribe video: {str(e)}", None, None, video_title
+
+    build_index()
+    summary = summary_generator(model_name)
+    example_queries = example_generator(model_name)
+    return "Youtube video downloaded, transcribed, and Index built successfully!", summary, example_queries, video_title
 
 
-def analyze_ytvideo(url, memorize, lite_mode=False, model_name="LITELLM"):
+def analyze_ytvideo(url, memorize, model_name=None):
     """
     Analyze YouTube video
     """
@@ -296,7 +404,7 @@ def analyze_ytvideo(url, memorize, lite_mode=False, model_name="LITELLM"):
             "video_title": None,
             "video_memoryupload_status": "Memory upload skipped"
         }
-    message, summary, example_queries, video_title = process_video(url, memorize, lite_mode)
+    message, summary, example_queries, video_title = process_video(url, memorize, model_name)
 
     memory_status = "Memory upload skipped"
     if memorize and summary:
@@ -306,7 +414,7 @@ def analyze_ytvideo(url, memorize, lite_mode=False, model_name="LITELLM"):
                 content=summary,
                 source_type="video",
                 source_ref=url,
-                model_name=model_name
+                model_name=_memory_model_name(model_name)
             )
         except Exception as e:
             print(f"Memory Palace save failed: {e}")
@@ -337,23 +445,33 @@ def savetodisk(files):
     return filenames
 
 
-def process_files(files, memorize):
+def process_files(files, memorize, model_name=None):
     """Process uploaded files"""
     file_format_validity = fileformatvaliditycheck(files)
     if not file_format_validity:
-        return "Please upload documents in pdf/txt/docx/png/jpg/jpeg format only.", None, None, None
+        allowed = "/".join(sorted(SUPPORTED_UPLOAD_EXTENSIONS))
+        return f"Please upload documents in {allowed} format only.", None, None, None
 
     uploaded_filenames = savetodisk(files)
     file_title = uploaded_filenames[-1] if uploaded_filenames else "Unknown"
 
+    # Audio uploads are transcribed so the index only ever sees text.
+    for file_name in uploaded_filenames:
+        if _file_extension(file_name) in AUDIO_UPLOAD_EXTENSIONS:
+            try:
+                transcribe_media_file(file_name, f"{os.path.splitext(file_name)[0]}_transcript.txt")
+            except Exception as e:
+                _cleanup_media_files()
+                return f"Failed to transcribe {file_name}: {str(e)}", None, None, file_title
+
     build_index()
-    summary = summary_generator()
-    example_queries = example_generator()
+    summary = summary_generator(model_name)
+    example_queries = example_generator(model_name)
 
     return "Files uploaded and Index built successfully!", summary, example_queries, file_title
 
 
-def analyze_file(files, memorize, model_name="LITELLM"):
+def analyze_file(files, memorize, model_name=None):
     """
     Analyze uploaded files
     """
@@ -366,7 +484,7 @@ def analyze_file(files, memorize, model_name="LITELLM"):
             "file_title": None,
             "file_memoryupload_status": "Memory upload skipped"
         }
-    message, summary, example_queries, file_title = process_files(files, memorize)
+    message, summary, example_queries, file_title = process_files(files, memorize, model_name)
 
     memory_status = "Memory upload skipped"
     if memorize and summary:
@@ -377,7 +495,7 @@ def analyze_file(files, memorize, model_name="LITELLM"):
                 content=summary,
                 source_type="file",
                 source_ref=file_title,
-                model_name=model_name
+                model_name=_memory_model_name(model_name)
             )
         except Exception as e:
             print(f"Memory Palace save failed: {e}")
@@ -395,31 +513,21 @@ def analyze_file(files, memorize, model_name="LITELLM"):
 
 # ========== Article Analysis ==========
 
-def download_and_parse_article(url):
-    """Download and parse article using newspaper3k"""
-    if Article is None:
-        print("newspaper3k is not installed. Skipping newspaper article parsing.")
-        return None
-    article = Article(url)
-    try:
-        article.download()
-        article.parse()
-        if len(article.text.split()) < 75:
-            raise Exception("Article is too short. Probably the article is behind a paywall.")
-        return article
-    except Exception as e:
-        print(f"Failed to download and parse article from URL using newspaper package: {url}. Error: {str(e)}")
-        return None
+def fetch_article(url):
+    """Fetch and parse an article through the SSRF-safe link ingestion downloader.
 
+    Every redirect hop is validated against private networks and the download
+    is size capped. Returns ScrapedContent, or None when the page is unusable.
+    """
+    from helper_functions.link_ingestion import LinkIngestionError, scrape_public_article
 
-def alternative_article_download(url):
-    """Alternative article download using BeautifulSoup"""
     try:
-        req = requests.get(url)
-        soup = BeautifulSoup(req.content, 'html.parser')
-        return soup.get_text()
+        return scrape_public_article(url)
+    except LinkIngestionError as e:
+        logger.warning("Article fetch rejected for %s: %s", url, e)
+        return None
     except Exception as e:
-        print(f"Failed to download article using beautifulsoup method from URL: {url}. Error: {str(e)}")
+        logger.warning("Article fetch failed for %s: %s", url, e)
         return None
 
 
@@ -429,28 +537,23 @@ def save_article_text(text):
         f.write(text)
 
 
-def process_article(url, memorize):
+def process_article(url, memorize, model_name=None):
     """Process article from URL"""
-    article = download_and_parse_article(url)
-    if not article:
-        article_text = alternative_article_download(url)
-        if not article_text:
-            return "Failed to download and parse article. Please check the URL and try again.", None, None, None
-        else:
-            save_article_text(article_text)
-            article_title = "Unknown"
-    else:
-        save_article_text(article.text)
-        article_title = article.title
+    article = fetch_article(url)
+    min_words = getattr(config, "knowledge_archive_min_word_count", 75)
+    if not article or not article.content or article.word_count < min_words:
+        return "Failed to download and parse article. Please check the URL and try again.", None, None, None
+    save_article_text(article.content)
+    article_title = article.title or "Unknown"
 
     build_index()
-    summary = summary_generator()
-    example_queries = example_generator()
+    summary = summary_generator(model_name)
+    example_queries = example_generator(model_name)
 
     return "Article downloaded and Index built successfully!", summary, example_queries, article_title
 
 
-def analyze_article(url, memorize, model_name="LITELLM"):
+def analyze_article(url, memorize, model_name=None):
     """
     Analyze article from URL.
 
@@ -466,14 +569,13 @@ def analyze_article(url, memorize, model_name="LITELLM"):
             "article_title": None,
             "article_memoryupload_status": "Memory upload skipped"
         }
-    message, summary, example_queries, article_title = process_article(url, memorize)
+    message, summary, example_queries, article_title = process_article(url, memorize, model_name)
 
     memory_status = "Memory upload skipped"
     if memorize and summary:
         try:
             # Route articles to Knowledge Archive (indexed articles)
             from helper_functions.knowledge_archive_db import KnowledgeArchiveDB
-            from helper_functions.knowledge_archive_scraper import scrape_article
             from helper_functions.knowledge_archive_processor import process_article as process_archive
 
             db = KnowledgeArchiveDB()
@@ -481,8 +583,8 @@ def analyze_article(url, memorize, model_name="LITELLM"):
             if db.url_exists(url):
                 memory_status = "Already in Knowledge Archive (skipped)"
             else:
-                scraped = scrape_article(url)
-                min_word_count = 75
+                scraped = fetch_article(url)
+                min_word_count = getattr(config, "knowledge_archive_min_word_count", 75)
                 if scraped and scraped.word_count >= min_word_count:
                     entry = process_archive(scraped, url)
                     db.add_entry(entry)
@@ -495,7 +597,7 @@ def analyze_article(url, memorize, model_name="LITELLM"):
                         content=summary,
                         source_type="article",
                         source_ref=url,
-                        model_name=model_name
+                        model_name=_memory_model_name(model_name)
                     )
         except Exception as e:
             print(f"Knowledge Archive save failed: {e}")
@@ -554,17 +656,38 @@ def transcribe_audio_with_whisper():
     """Transcribe audio using Whisper"""
     if getattr(whisper, "load_model", None) is None:
         raise ImportError("openai-whisper is not installed")
-    model = whisper.load_model("base")
+    model = whisper.load_model(getattr(config, "whisper_model_name", None) or "base")
     return model.transcribe(os.path.join(UPLOAD_FOLDER, "audio.mp3"))
 
 
-def save_transcript(text):
+def save_transcript(text, file_name="media_transcript.txt"):
     """Save transcript to file"""
-    with open(os.path.join(UPLOAD_FOLDER, "media_transcript.txt"), "w") as f:
+    with open(os.path.join(UPLOAD_FOLDER, file_name), "w") as f:
         f.write(text)
 
 
-def process_media(url, memorize):
+def _cleanup_media_files():
+    """Remove intermediate audio/video files so they are never indexed."""
+    for name in ("audio.mp3", "video.mp4"):
+        path = os.path.join(UPLOAD_FOLDER, name)
+        if os.path.exists(path):
+            os.remove(path)
+
+
+def transcribe_media_file(file_name, transcript_name="media_transcript.txt"):
+    """Extract audio from a file in UPLOAD_FOLDER, transcribe it, and save the text.
+
+    The source media and intermediate audio are removed afterwards.
+    """
+    rename_and_extract_audio(file_name)
+    try:
+        media_text = transcribe_audio_with_whisper()
+        save_transcript(media_text["text"], transcript_name)
+    finally:
+        _cleanup_media_files()
+
+
+def process_media(url, memorize, model_name=None):
     """Process media file (audio/video) from URL"""
     try:
         if "overcast.fm" in url:
@@ -580,18 +703,19 @@ def process_media(url, memorize):
         media_text = transcribe_audio_with_whisper()
     except Exception as e:
         print(f"Failed to transcribe media with Whisper. Error: {str(e)}")
+        _cleanup_media_files()
         return "Failed to transcribe media. Please install Whisper and try again.", None, None, None
     save_transcript(media_text["text"])
-    os.remove(os.path.join(UPLOAD_FOLDER, "audio.mp3"))
+    _cleanup_media_files()
 
     build_index()
-    summary = summary_generator()
-    example_queries = example_generator()
+    summary = summary_generator(model_name)
+    example_queries = example_generator(model_name)
 
     return "Media downloaded and Index built successfully!", summary, example_queries, media_title
 
 
-def analyze_media(url, memorize, model_name="LITELLM"):
+def analyze_media(url, memorize, model_name=None):
     """
     Analyze media from URL
     """
@@ -605,7 +729,7 @@ def analyze_media(url, memorize, model_name="LITELLM"):
             "media_memoryupload_status": "Memory upload skipped"
         }
 
-    message, summary, example_queries, media_title = process_media(url, memorize)
+    message, summary, example_queries, media_title = process_media(url, memorize, model_name)
 
     memory_status = "Memory upload skipped"
     if memorize and summary:
@@ -615,7 +739,7 @@ def analyze_media(url, memorize, model_name="LITELLM"):
                 content=summary,
                 source_type="media",
                 source_ref=url,
-                model_name=model_name
+                model_name=_memory_model_name(model_name)
             )
         except Exception as e:
             print(f"Memory Palace save failed: {e}")

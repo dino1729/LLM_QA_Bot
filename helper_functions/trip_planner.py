@@ -3,7 +3,7 @@ Trip Planner
 Uses unified LLM client via chat_generation
 """
 from config import config
-from helper_functions.chat_generation import generate_chat
+from helper_functions.chat_generation import generate_chat, normalize_model_name
 
 
 def generate_trip_plan(city, days, model_name=None):
@@ -19,8 +19,7 @@ def generate_trip_plan(city, days, model_name=None):
         Trip plan string
     """
     # Use config default if no model specified
-    if model_name is None:
-        model_name = "LITELLM_SMART"
+    model_name = normalize_model_name(model_name or getattr(config, "default_trip_model_name", None)) or "LITELLM_SMART"
     # Check if days input is a number
     try:
         days = int(days)

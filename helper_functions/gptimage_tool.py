@@ -1,19 +1,27 @@
 """
 Unified image tool.
-• No args  ................ generate new image  (OpenAI Images.generate)
-• <image_path> ............ edit existing image (Azure OpenAI Images/edits curl)
-Core logic from gptimagegen.py & gptimageedit.py preserved.
+- No args ................ generate new image (OpenAI Images.generate)
+- <image_path> ........... edit existing image (Azure OpenAI images/edits)
+
+Prompt enhancement and surprise prompts are text LLM calls and go through
+get_client(); only the image API calls are provider-specific.
 """
 
 DEBUG_LOG = False  # Set to True to enable debug logging
 
-import traceback, threading, json, subprocess, base64, time, os, sys, random # Restored imports
-from queue import Queue                # Restored import
+import base64
+import os
+import sys
 import tempfile
+import traceback
+import uuid
+
+import requests
 from PIL import Image
-from openai import OpenAI, AzureOpenAI # Ensure AzureOpenAI is imported
-import os # Ensure os is imported for path manipulation
+from openai import OpenAI
+
 from config import config
+from helper_functions.llm_client import get_client
 
 # -------------- Detect mode --------------
 # Only run argument parsing if running as a script, not when imported
@@ -28,19 +36,6 @@ else:
     image_path = None
 
 # -------------- Shared helpers --------------
-def _mask(secret: str, show: int = 4) -> str:
-    if not secret: return "None"
-    if len(secret) <= show * 2: return "*" * len(secret)
-    return f"{secret[:show]}{'*'*(len(secret)-show*2)}{secret[-show:]}"
-
-def debug_print(label, value, pretty=False):
-    if not DEBUG_LOG:
-        return
-    if pretty and isinstance(value, dict):
-        print(f"[DEBUG] {label}:"); print(json.dumps(value, indent=2))
-    else:
-        print(f"[DEBUG] {label}: {value}")
-
 def _ensure_png(path: str) -> str:
     """
     Return a PNG filepath for the given image.
@@ -63,8 +58,38 @@ def _get_azure_endpoint() -> str | None:
     """Resolve the Azure/OpenAI image endpoint from either supported env name."""
     return os.getenv("AZURE_OPENAI_ENDPOINT") or _get_openai_base_url()
 
+
+def _get_azure_image_api_version() -> str:
+    """Azure images API version: env override, then config, then the known-good default."""
+    return (
+        os.getenv("AZURE_OPENAI_API_VERSION")
+        or getattr(config, "azure_image_api_version", None)
+        or "2025-04-01-preview"
+    )
+
+
+def _image_request_timeout() -> float:
+    try:
+        return float(getattr(config, "image_request_timeout_seconds", 180) or 180)
+    except (TypeError, ValueError):
+        return 180.0
+
+
+def get_prompt_client():
+    """Unified LLM client for image prompt enhancement and surprise prompts."""
+    return get_client(
+        provider=getattr(config, "image_prompt_provider", None) or "litellm",
+        model_tier=getattr(config, "image_prompt_tier", None) or "fast",
+        model_name=getattr(config, "image_prompt_model_name", None) or None,
+    )
+
+
+def unique_image_path(prefix: str) -> str:
+    """Return a fresh PNG path in DATA_DIR so results never overwrite each other."""
+    return os.path.join(DATA_DIR, f"{prefix}_{uuid.uuid4().hex}.png")
+
 # -------------- Prompt Enhancement --------------
-def prompt_enhancer(original_prompt: str, client) -> str:
+def prompt_enhancer(original_prompt: str, client=None) -> str:
     """Uses configured model to enhance the user's prompt for image generation."""
     if DEBUG_LOG:
         print(f"[DEBUG] Entered prompt_enhancer with original_prompt: {original_prompt}")
@@ -88,10 +113,8 @@ def prompt_enhancer(original_prompt: str, client) -> str:
     Ethical Note:
     You always promote ethical creativity, consent-respecting descriptions, and non-exploitative framing."""
     try:
-        if DEBUG_LOG:
-            print("[DEBUG] Sending request to client.chat.completions.create")
-        response = client.chat.completions.create(
-            model=config.openai_image_enhancement_model,
+        client = client or get_prompt_client()
+        response = client.chat_completion(
             messages=[
                 {"role": "system", "content": system_message},
                 {"role": "user", "content": original_prompt}
@@ -99,9 +122,7 @@ def prompt_enhancer(original_prompt: str, client) -> str:
             max_tokens=200,
             temperature=0.5
         )
-        if DEBUG_LOG:
-            print("[DEBUG] Received response from client")
-        enhanced_prompt = response.choices[0].message.content.strip()
+        enhanced_prompt = (response or "").strip()
         if DEBUG_LOG:
             print(f"[DEBUG] enhanced_prompt: {enhanced_prompt}")
         # Basic validation: ensure it's not empty and different enough
@@ -120,17 +141,15 @@ def prompt_enhancer(original_prompt: str, client) -> str:
         return original_prompt # Fallback to original prompt on error
 
 # NEW Function to generate a surprising prompt
-def generate_surprise_prompt(client) -> str:
+def generate_surprise_prompt(client=None) -> str:
     """Uses configured model to generate a surprising and creative image prompt."""
     if DEBUG_LOG:
         print("[DEBUG] Entered generate_surprise_prompt")
         print(f"[DEBUG] Client type: {type(client)}")
     system_message = """You are an AI assistant tasked with generating surprising, creative, and unexpected prompts for an AI image generation model. Your goal is to inspire the user with something they wouldn't normally think of. Combine unrelated concepts, imagine fantastical scenarios, or describe abstract ideas visually. Avoid clichés and common tropes. Respond only with the generated prompt, no preamble or explanation."""
     try:
-        if DEBUG_LOG:
-            print("[DEBUG] Sending request to client.chat.completions.create for surprise prompt")
-        response = client.chat.completions.create(
-            model=config.openai_image_enhancement_model,
+        client = client or get_prompt_client()
+        response = client.chat_completion(
             messages=[
                 {"role": "system", "content": system_message},
                 {"role": "user", "content": "Generate a surprising image prompt."}
@@ -138,9 +157,7 @@ def generate_surprise_prompt(client) -> str:
             max_tokens=150,
             temperature=1.0 # Higher temperature for more creativity
         )
-        if DEBUG_LOG:
-            print("[DEBUG] Received response from client for surprise prompt")
-        surprise_prompt = response.choices[0].message.content.strip()
+        surprise_prompt = (response or "").strip()
         if DEBUG_LOG:
             print(f"[DEBUG] surprise_prompt: {surprise_prompt}")
         # Basic validation
@@ -159,88 +176,6 @@ def generate_surprise_prompt(client) -> str:
         return "A clockwork octopus serving tea in a submerged Victorian parlor."
 
 
-# Restored CHARACTER_PAIRS
-CHARACTER_PAIRS = [
-    ("Rick Sanchez", "Morty"),
-    ("Donald Trump", "Narendra Modi"),
-    ("Sherlock Holmes", "Dr. Watson"),
-    ("Frodo", "Samwise Gamgee"),
-    ("Mario", "Luigi"),
-    ("Batman", "Joker"),
-    ("Harry Potter", "Hermione Granger"),
-    ("C‑3PO", "R2‑D2"),
-    ("Yoda", "Luke Skywalker"),
-    ("Tony Stark", "Steve Rogers")
-]
-
-# Restored message_queue
-message_queue: Queue[tuple[str, str]] = Queue()
-
-# Restored spawn_funny_thread function
-def spawn_funny_thread(mode: str, prompt: str, *, client=None,
-                       azure_api_key=None, azure_endpoint=None, api_version=None):
-    """
-    Streams a humorous two‑person dialogue in the background.
-    A random character pair is chosen once per invocation and reused.
-    Uses the provided OpenAI client if given, otherwise builds an Azure client.
-    """
-    char1, char2 = random.choice(CHARACTER_PAIRS)
-    stop_evt = threading.Event()
-
-    def _persona(name): return f"Respond as {name} commenting on the prompt."
-
-    def _worker():
-        # Determine which client to use
-        local_client = client
-        if local_client is None:
-            # This import needs to be here if AzureOpenAI is only used here
-            from openai import AzureOpenAI
-            local_client = AzureOpenAI(
-                api_key=azure_api_key,
-                azure_endpoint=azure_endpoint,
-                api_version=api_version
-            )
-
-        history = [
-            {"role": "system",
-             "content": f"You are simulating a funny conversation between {char1} and {char2}."},
-            {"role": "user",
-             "content": f"The system is processing this prompt: '{prompt}'. Begin the conversation."}
-        ]
-        speaker = char1
-        while not stop_evt.is_set():
-            turn = history + [{"role": "system", "content": _persona(speaker)}]
-            try:
-                chat = local_client.chat.completions.create(
-                    model=config.openai_image_enhancement_model,
-                    messages=turn,
-                    max_tokens=100,
-                    temperature=0.75
-                )
-                msg = chat.choices[0].message.content.strip()
-                # print(f"{speaker}: {msg}\n") # Commented out to prevent console output
-                message_queue.put((speaker, msg))
-                history.append({"role": "assistant", "content": msg})
-                speaker = char2 if speaker == char1 else char1
-            except Exception as e:
-                print("[FunnyThread] error:", e) # This error print remains
-                traceback.print_exc()
-                stop_evt.set()
-            stop_evt.wait(20)
-
-    threading.Thread(target=_worker, daemon=True).start()
-    return stop_evt
-
-# Restored pop_funny_messages function
-def pop_funny_messages() -> list[tuple[str, str]]:
-    """
-    Drain and return all queued funny‑thread messages as (speaker, text) tuples.
-    """
-    items = []
-    while not message_queue.empty():
-        items.append(message_queue.get())
-    return items
-
 # Define the output directory relative to the script
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(SCRIPT_DIR, "data")
@@ -256,113 +191,70 @@ def run_generate(prompt: str | None = None, size: str = "1024x1024") -> str:
     if prompt is None:
         prompt = "A futuristic cityscape at sunset, synthwave style"
 
-    # Restored conditional thread spawning
-    stop_evt = None
-    disable_funny = os.getenv("DISABLE_FUNNY_THREAD", "1").lower() in ("1", "true", "yes")
-    if not disable_funny:
-        stop_evt = spawn_funny_thread("generate", prompt, client=client)
-
-    out_path = os.path.join(DATA_DIR, "output_gen.png") # Define out_path inside DATA_DIR
+    out_path = unique_image_path("gen")
 
     try:
-        # print("Generating image... (this may take a while)")
-        t0 = time.time()
-        # Use the provided prompt directly and the size parameter
-        img = client.images.generate(model=config.openai_image_model, prompt=prompt, n=1, size=size) # Pass size here
-        # print(f"Image generation completed in {time.time()-t0:.2f}s")
-
+        img = client.images.generate(model=config.openai_image_model, prompt=prompt, n=1, size=size)
         image_bytes = base64.b64decode(img.data[0].b64_json)
         with open(out_path, "wb") as f:
             f.write(image_bytes)
-        # print(f"Saved as {out_path}")
-    except Exception as e: # Add basic error handling if needed, or let it propagate
+    except Exception as e:
         print(f"Error during image generation: {e}")
         traceback.print_exc()
-        raise # Re-raise the exception
-    # Restored finally block
-    finally:
-        if stop_evt:
-            stop_evt.set() # Ensure thread is stopped only if started
+        raise
 
     return out_path
 
 # ------------------ EDIT FLOW ------------------
 # Add size parameter with default
 def run_edit(image_path: str, prompt: str | None = None, size: str = "1024x1024") -> str:
-    # If AzureOpenAI was removed previously and is needed for the funny thread, ensure it's imported within spawn_funny_thread or globally.
-    # Ensure AzureOpenAI is imported for potential enhancement use
-    from openai import AzureOpenAI
-
     azure_api_key   = os.getenv("AZURE_OPENAI_API_KEY") or os.getenv("OPENAI_API_KEY")
     azure_endpoint  = _get_azure_endpoint()
-    api_version     = os.getenv("AZURE_OPENAI_API_VERSION", "2025-04-01-preview")
+    api_version     = _get_azure_image_api_version()
     azure_deployment= os.getenv("AZURE_OPENAI_DEPLOYMENT")
 
     if not all([azure_api_key, azure_endpoint, azure_deployment]):
-        # print("Missing Azure configuration env vars.")
         raise Exception("Missing Azure configuration env vars.")
 
     if prompt is None:
         prompt = "Turn the subject into a cyberpunk character with neon lights"
 
-    image_path = _ensure_png(image_path)     # NEW  ➜ always pass PNG to the API
-
-    # Restored conditional thread spawning
-    stop_evt = None
-    disable_funny = os.getenv("DISABLE_FUNNY_THREAD", "1").lower() in ("1", "true", "yes")
-    if not disable_funny:
-        stop_evt = spawn_funny_thread(
-            "edit",
-            prompt,
-            azure_api_key=azure_api_key,
-            azure_endpoint=azure_endpoint,
-            api_version=api_version
-        )
-
-    out_path = os.path.join(DATA_DIR, "output_edit.png") # Define out_path inside DATA_DIR
+    png_path = _ensure_png(image_path)  # always pass PNG to the API
+    out_path = unique_image_path("edit")
+    api_url = f"{azure_endpoint.rstrip('/')}/openai/deployments/{azure_deployment}/images/edits"
 
     try:
-        # ---------- curl call identical to original ----------
-        api_url = f"{azure_endpoint}/openai/deployments/{azure_deployment}/images/edits?api-version={api_version}"
-        curl_cmd = [
-            "curl","-X","POST",api_url,
-            "-H",f"api-key: {azure_api_key}",
-            f"-Fimage=@{image_path}",
-            # Use the provided prompt directly
-            f"-Fprompt={prompt}",
-            # Add the size parameter to the curl command
-            f"-Fsize={size}"
-        ]
-        # print("Editing image via Azure OpenAI... (this may take a while)")
-        t0=time.time()
-        proc=subprocess.run(curl_cmd,capture_output=True,text=True, check=True) # Added check=True
+        # Multipart upload via requests: prompt and size are plain form fields
+        # (no curl "@file" expansion) and the key never appears in a process list.
+        with open(png_path, "rb") as image_file:
+            response = requests.post(
+                api_url,
+                params={"api-version": api_version},
+                headers={"api-key": azure_api_key},
+                files={"image": (os.path.basename(png_path), image_file, "image/png")},
+                data={"prompt": prompt, "size": size},
+                timeout=_image_request_timeout(),
+            )
         try:
-            resp = json.loads(proc.stdout)
-        except json.JSONDecodeError:
-            # print("Cannot decode response:",proc.stdout)
-            raise Exception("Failed to decode response from API")
-        if 'error' in resp:
-            # print("API Error:",resp['error'])
+            resp = response.json()
+        except ValueError:
+            raise Exception(f"Failed to decode response from API (HTTP {response.status_code})")
+        if not isinstance(resp, dict):
+            raise Exception("Unexpected response from API")
+        if resp.get("error"):
             raise Exception(f"API Error: {resp['error']}")
-        b64=resp['data'][0]['b64_json']
-        # print(f"Edit completed in {time.time()-t0:.2f}s")
-        with open(out_path,"wb") as f:
+        if response.status_code >= 400:
+            raise Exception(f"API Error: HTTP {response.status_code}")
+        b64 = resp["data"][0]["b64_json"]
+        with open(out_path, "wb") as f:
             f.write(base64.b64decode(b64))
-        # print(f"Saved edited image as {out_path}")
-    except subprocess.CalledProcessError as e:
-        # print(f"Curl command failed with return code {e.returncode}")
-        # print("Stderr:", e.stderr)
-        # Re-raise or handle as appropriate, finally block will still run
-        raise
     except Exception as e:
         print(f"Error during image edit: {e}")
         traceback.print_exc()
         raise
-
-    # Restored finally block
     finally:
-        if stop_evt:
-            stop_evt.set() # Ensure thread is stopped only if started
+        if png_path != image_path and os.path.exists(png_path):
+            os.remove(png_path)
 
     return out_path
 
@@ -420,11 +312,7 @@ def prompt_enhancer_unified(original_prompt: str, provider: str = "openai") -> s
     if provider.lower() == "nvidia":
         from helper_functions.nvidia_image_gen import prompt_enhancer_nvidia
         return prompt_enhancer_nvidia(original_prompt)
-    else:
-        api_key = os.getenv("OPENAI_API_KEY")
-        base_url = _get_openai_base_url()
-        client = OpenAI(api_key=api_key, base_url=base_url)
-        return prompt_enhancer(original_prompt, client)
+    return prompt_enhancer(original_prompt)
 
 
 def generate_surprise_prompt_unified(provider: str = "openai") -> str:
@@ -440,11 +328,7 @@ def generate_surprise_prompt_unified(provider: str = "openai") -> str:
     if provider.lower() == "nvidia":
         from helper_functions.nvidia_image_gen import generate_surprise_prompt_nvidia
         return generate_surprise_prompt_nvidia()
-    else:
-        api_key = os.getenv("OPENAI_API_KEY")
-        base_url = _get_openai_base_url()
-        client = OpenAI(api_key=api_key, base_url=base_url)
-        return generate_surprise_prompt(client)
+    return generate_surprise_prompt()
 
 
 # ------------------ MAIN ------------------
@@ -459,7 +343,5 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         # print("\nInterrupted by user.")
         sys.exit(130)
-    except Exception as e:
-        # print("ERROR:",e)
-        # traceback.print_exc()
+    except Exception:
         sys.exit(1)

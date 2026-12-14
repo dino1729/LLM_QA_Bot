@@ -13,7 +13,9 @@ config_dir = os.path.dirname(os.path.abspath(__file__))
 
 # load yaml config
 with open(os.path.join(config_dir, "config.yml"), "r") as f:
-    config_yaml = yaml.safe_load(f)
+    # An empty config.yml parses to None; treat it as "no settings" so every
+    # .get() below falls back to its safe default instead of crashing.
+    config_yaml = yaml.safe_load(f) or {}
 
 # load .env config (if exists)
 env_path = os.path.join(config_dir, ".env")
@@ -131,6 +133,12 @@ nvidia_text_model = config_yaml.get("nvidia_text_model")
 # OpenAI Image Generation Configuration - no hardcoded defaults
 openai_image_model = config_yaml.get("openai_image_model")
 openai_image_enhancement_model = config_yaml.get("openai_image_enhancement_model")
+azure_image_api_version = config_yaml.get("azure_image_api_version", "2025-04-01-preview")
+image_request_timeout_seconds = config_yaml.get("image_request_timeout_seconds", 180)
+# Text LLM used for image prompt enhancement and "surprise me" prompts (via get_client)
+image_prompt_provider = config_yaml.get("image_prompt_provider", "litellm")
+image_prompt_tier = config_yaml.get("image_prompt_tier", "fast")
+image_prompt_model_name = config_yaml.get("image_prompt_model_name")
 
 # Whisper Configuration (for audio transcription)
 whisper_model_name = config_yaml.get("whisper_model_name")
@@ -138,6 +146,10 @@ whisper_model_name = config_yaml.get("whisper_model_name")
 # Riva TTS Configuration (for text-to-speech)
 # Empty string means use service default voice
 riva_tts_voice_name = config_yaml.get("riva_tts_voice_name", "")
+riva_grpc_uri = config_yaml.get("riva_grpc_uri", "grpc.nvcf.nvidia.com:443")
+riva_tts_function_id = config_yaml.get(
+    "riva_tts_function_id", "877104f7-e885-42b9-8de8-f6e4c6303969"
+)
 
 # Chatterbox TTS Configuration (GPU-accelerated on-device TTS)
 # All settings are required when using Chatterbox TTS - no hardcoded defaults
@@ -224,9 +236,6 @@ yahoo_id = config_yaml.get("yahoo_id")
 yahoo_app_password = config_yaml.get("yahoo_app_password")
 receiver_email = config_yaml.get("receiver_email", "")
 
-# Local TTS service URL (legacy local_text_to_speech endpoint)
-local_tts_url = config_yaml.get("local_tts_url", "")
-
 # Telegram Bot Token
 telegram_bot_token = config_yaml.get("telegram_bot_token")
 
@@ -241,6 +250,12 @@ memory_palace_similarity_threshold = memory_palace_config.get("similarity_thresh
 memory_palace_recency_window_days = memory_palace_config.get("recency_window_days", 30)
 memory_palace_blend_with_generated = memory_palace_config.get("blend_with_generated", True)
 memory_palace_index_folder = memory_palace_config.get("index_folder", "./memory_palace/lessons_index")
+memory_palace_context_chars = memory_palace_config.get("context_chars", 24000)
+memory_palace_history_turns = memory_palace_config.get("history_turns", 6)
+
+# Supabase memory chat (LLM calls route through get_client; embeddings stay on Azure)
+supabase_memory_provider = config_yaml.get("supabase_memory_provider", "litellm")
+supabase_memory_tier = config_yaml.get("supabase_memory_tier", "smart")
 
 # Link ingestion configuration (Telegram and CLI)
 link_ingestion_config = config_yaml.get("link_ingestion", {})

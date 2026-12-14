@@ -1,6 +1,6 @@
 # LLM_QA_Bot Frontend
 
-React + TypeScript + Vite UI for the LLM_QA_Bot FastAPI/Gradio backend. This layer calls `/api/*` routes exposed by `gradio_ui_full.py` (or `misc_scripts/azure_gradioui.py`) and renders tabs for Document Q&A, AI chat, fun tools, and the Image Studio.
+React + TypeScript + Vite UI for the LLM_QA_Bot FastAPI/Gradio backend. This layer calls `/api/*` routes exposed by `gradio_ui_full.py` and renders tabs for Document Q&A, AI chat, fun tools, and the Image Studio.
 
 ## Quick Start
 - Install deps: `cd frontend && npm install`.

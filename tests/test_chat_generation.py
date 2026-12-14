@@ -8,65 +8,38 @@ This is correct behavior for unit tests - we're testing specific code paths,
 not using actual configuration values.
 """
 import pytest
-from unittest.mock import Mock, MagicMock, patch
+from unittest.mock import Mock, patch
 from helper_functions import chat_generation
 
 
 class TestGenerateChat:
     """Tests for generate_chat() function - uses test placeholder model names"""
     
-    @patch('helper_functions.chat_generation.OpenAI')
-    def test_generate_chat_dynamic_litellm(self, mock_openai_class):
-        """Test dynamic LiteLLM model (e.g., LITELLM:test-model)"""
+    @patch('helper_functions.chat_generation.get_client')
+    def test_generate_chat_dynamic_litellm(self, mock_get_client):
+        """Dynamic LiteLLM model (LITELLM:test-model) routes through get_client."""
         mock_client = Mock()
-        mock_response = Mock()
-        mock_response.choices = [Mock()]
-        mock_response.choices[0].message.content = "LiteLLM response"
-        mock_client.chat.completions.create.return_value = mock_response
-        mock_openai_class.return_value = mock_client
-        
+        mock_client.chat_completion.return_value = "LiteLLM response"
+        mock_get_client.return_value = mock_client
+
         conversation = [{"role": "user", "content": "Hello"}]
         result = chat_generation.generate_chat(
-            "LITELLM:test-litellm-model", 
-            conversation, 
-            0.7, 
-            1000
-        )
-        
-        assert result == "LiteLLM response"
-        mock_client.chat.completions.create.assert_called_once()
-        # Verify the actual model name was passed (without LITELLM: prefix)
-        call_args = mock_client.chat.completions.create.call_args
-        assert call_args[1]["model"] == "test-litellm-model"
-
-    @patch('helper_functions.chat_generation.OpenAI')
-    def test_generate_chat_dynamic_litellm_reasoning_content(self, mock_openai_class):
-        """Dynamic LiteLLM routes should handle providers that omit message.content."""
-        mock_client = Mock()
-        mock_message = Mock(content=None, reasoning_content="Reasoning text response")
-        mock_response = Mock()
-        mock_response.choices = [Mock(message=mock_message)]
-        mock_client.chat.completions.create.return_value = mock_response
-        mock_openai_class.return_value = mock_client
-
-        result = chat_generation.generate_chat(
             "LITELLM:test-litellm-model",
-            [{"role": "user", "content": "Hello"}],
+            conversation,
             0.7,
             1000
         )
 
-        assert result == "Reasoning text response"
+        assert result == "LiteLLM response"
+        mock_get_client.assert_called_once_with(provider="litellm", model_name="test-litellm-model")
+        mock_client.chat_completion.assert_called_once_with(conversation, 0.7, 1000)
 
-    @patch('helper_functions.chat_generation.OpenAI')
-    def test_generate_chat_dynamic_litellm_empty_content(self, mock_openai_class):
+    @patch('helper_functions.chat_generation.get_client')
+    def test_generate_chat_dynamic_litellm_empty_content(self, mock_get_client):
         """Dynamic LiteLLM routes should return an empty string, not None."""
         mock_client = Mock()
-        mock_message = Mock(content=None, reasoning_content=None)
-        mock_response = Mock()
-        mock_response.choices = [Mock(message=mock_message)]
-        mock_client.chat.completions.create.return_value = mock_response
-        mock_openai_class.return_value = mock_client
+        mock_client.chat_completion.return_value = None
+        mock_get_client.return_value = mock_client
 
         result = chat_generation.generate_chat(
             "LITELLM:test-litellm-model",
@@ -76,29 +49,25 @@ class TestGenerateChat:
         )
 
         assert result == ""
-    
-    @patch('helper_functions.chat_generation.OpenAI')
-    def test_generate_chat_dynamic_ollama(self, mock_openai_class):
-        """Test dynamic Ollama model (e.g., OLLAMA:test-model:3b)"""
+
+    @patch('helper_functions.chat_generation.get_client')
+    def test_generate_chat_dynamic_ollama(self, mock_get_client):
+        """Dynamic Ollama model (OLLAMA:test-model:3b) keeps the tag after the prefix."""
         mock_client = Mock()
-        mock_response = Mock()
-        mock_response.choices = [Mock()]
-        mock_response.choices[0].message.content = "Ollama response"
-        mock_client.chat.completions.create.return_value = mock_response
-        mock_openai_class.return_value = mock_client
-        
+        mock_client.chat_completion.return_value = "Ollama response"
+        mock_get_client.return_value = mock_client
+
         conversation = [{"role": "user", "content": "Hello"}]
         result = chat_generation.generate_chat(
-            "OLLAMA:test-ollama:3b", 
-            conversation, 
-            0.7, 
+            "OLLAMA:test-ollama:3b",
+            conversation,
+            0.7,
             1000
         )
-        
+
         assert result == "Ollama response"
-        call_args = mock_client.chat.completions.create.call_args
-        assert call_args[1]["model"] == "test-ollama:3b"
-    
+        mock_get_client.assert_called_once_with(provider="ollama", model_name="test-ollama:3b")
+
     @patch('helper_functions.chat_generation.get_client')
     def test_generate_chat_litellm_fast(self, mock_get_client):
         """Test predefined LiteLLM FAST tier"""
@@ -401,52 +370,6 @@ class TestGenerateChat:
             call_args = mock_client.chat_completion.call_args
             assert call_args[0][2] == max_tokens
     
-    @patch('helper_functions.chat_generation.OpenAI')
-    def test_generate_chat_litellm_uses_correct_config(self, mock_openai_class):
-        """Test that LiteLLM uses correct base_url and api_key from config"""
-        mock_client = Mock()
-        mock_response = Mock()
-        mock_response.choices = [Mock()]
-        mock_response.choices[0].message.content = "Response"
-        mock_client.chat.completions.create.return_value = mock_response
-        mock_openai_class.return_value = mock_client
-        
-        conversation = [{"role": "user", "content": "Hello"}]
-        chat_generation.generate_chat(
-            "LITELLM:test-model", 
-            conversation, 
-            0.7, 
-            1000
-        )
-        
-        # Verify OpenAI client was initialized with config values
-        mock_openai_class.assert_called_once()
-        call_args = mock_openai_class.call_args
-        assert "base_url" in call_args[1]
-        assert "api_key" in call_args[1]
-    
-    @patch('helper_functions.chat_generation.OpenAI')
-    def test_generate_chat_ollama_uses_correct_config(self, mock_openai_class):
-        """Test that Ollama uses correct base_url"""
-        mock_client = Mock()
-        mock_response = Mock()
-        mock_response.choices = [Mock()]
-        mock_response.choices[0].message.content = "Response"
-        mock_client.chat.completions.create.return_value = mock_response
-        mock_openai_class.return_value = mock_client
-        
-        conversation = [{"role": "user", "content": "Hello"}]
-        chat_generation.generate_chat(
-            "OLLAMA:test-model", 
-            conversation, 
-            0.7, 
-            1000
-        )
-        
-        # Verify OpenAI client was initialized with ollama config
-        call_args = mock_openai_class.call_args
-        assert call_args[1]["api_key"] == "ollama"
-    
     @patch('helper_functions.chat_generation.get_client')
     def test_generate_chat_conversation_format(self, mock_get_client):
         """Test that conversation messages are passed correctly"""
@@ -506,23 +429,69 @@ class TestEdgeCases:
                 1000
             )
     
-    @patch('helper_functions.chat_generation.OpenAI')
-    def test_generate_chat_with_unicode_content(self, mock_openai_class):
+    @patch('helper_functions.chat_generation.get_client')
+    def test_generate_chat_with_unicode_content(self, mock_get_client):
         """Test handling of unicode content in conversation"""
         mock_client = Mock()
-        mock_response = Mock()
-        mock_response.choices = [Mock()]
-        mock_response.choices[0].message.content = "Response with unicode: café ñ"
-        mock_client.chat.completions.create.return_value = mock_response
-        mock_openai_class.return_value = mock_client
-        
+        mock_client.chat_completion.return_value = "Response with unicode: café ñ"
+        mock_get_client.return_value = mock_client
+
         conversation = [{"role": "user", "content": "Tell me about café culture"}]
         result = chat_generation.generate_chat(
-            "LITELLM:test-model", 
-            conversation, 
-            0.7, 
+            "LITELLM:test-model",
+            conversation,
+            0.7,
             1000
         )
-        
+
         assert "café" in result
         assert "ñ" in result
+
+
+class TestNormalizeModelName:
+    """Bare config/UI model names must become tokens generate_chat accepts."""
+
+    def test_bare_name_gets_litellm_prefix(self):
+        assert chat_generation.normalize_model_name("test-bare-model") == "LITELLM:test-bare-model"
+
+    def test_bare_name_uses_ollama_when_requested(self):
+        assert chat_generation.normalize_model_name("test-model", default_provider="ollama") == "OLLAMA:test-model"
+
+    def test_prefixed_and_legacy_names_pass_through(self):
+        assert chat_generation.normalize_model_name("litellm:test-model") == "LITELLM:test-model"
+        assert chat_generation.normalize_model_name("OLLAMA:test:3b") == "OLLAMA:test:3b"
+        assert chat_generation.normalize_model_name("litellm_fast") == "LITELLM_FAST"
+
+    def test_empty_name_returns_none(self):
+        assert chat_generation.normalize_model_name("") is None
+        assert chat_generation.normalize_model_name(None) is None
+
+    @patch('helper_functions.chat_generation.get_client')
+    def test_normalized_bare_name_is_accepted_by_generate_chat(self, mock_get_client):
+        mock_client = Mock()
+        mock_client.chat_completion.return_value = "ok"
+        mock_get_client.return_value = mock_client
+
+        name = chat_generation.normalize_model_name("test-bare-model")
+        assert chat_generation.generate_chat(name, [], 0.1, 10) == "ok"
+
+
+class TestParseModelName:
+    """parse_model_name is shared by the API and analyzers."""
+
+    def test_prefixed_names(self):
+        assert chat_generation.parse_model_name("LITELLM:test-model") == ("litellm", "smart", "test-model")
+        assert chat_generation.parse_model_name("OLLAMA:test:3b") == ("ollama", "smart", "test:3b")
+
+    def test_tier_tokens(self):
+        assert chat_generation.parse_model_name("LITELLM_SMART") == ("litellm", "smart", None)
+        assert chat_generation.parse_model_name("OLLAMA_FAST") == ("ollama", "fast", None)
+
+    @patch('helper_functions.chat_generation.config')
+    def test_legacy_and_bare_names_use_fallback_provider(self, mock_config):
+        mock_config.default_parse_fallback_provider = "litellm"
+        mock_config.default_parse_fallback_tier = "fast"
+        assert chat_generation.parse_model_name("GEMINI") == ("litellm", "fast", None)
+        assert chat_generation.parse_model_name("LITELLM") == ("litellm", "fast", None)
+        assert chat_generation.parse_model_name("test-bare-model") == ("litellm", "fast", "test-bare-model")
+        assert chat_generation.parse_model_name(None) == ("litellm", "fast", None)

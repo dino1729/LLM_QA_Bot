@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { api, isAbortError } from '../api';
+import { api, isAbortError, isTimeoutError } from '../api';
 
 export function FunTools() {
   const [subTab, setSubTab] = useState('city');
@@ -16,6 +16,7 @@ export function FunTools() {
   const [cityError, setCityError] = useState<string | null>(null);
   
   // Cravings
+  const [cravingCity, setCravingCity] = useState('');
   const [craving, setCraving] = useState('');
   const [cravingResult, setCravingResult] = useState('');
   const [cravingLoading, setCravingLoading] = useState(false);
@@ -97,7 +98,11 @@ export function FunTools() {
       setCityResult(res.plan);
       setCityError(null); // Clear error on success
     } catch (e) {
-      // Ignore abort errors (request cancelled)
+      if (isTimeoutError(e)) {
+        setCityError('Planning timed out. Try fewer days or a faster model.');
+        return;
+      }
+      // Ignore user-initiated cancellations
       if (isAbortError(e)) {
         return;
       }
@@ -111,18 +116,27 @@ export function FunTools() {
 
   const handleCravings = async () => {
     if (!model) return;
+    const trimmedCity = cravingCity.trim();
+    if (!trimmedCity) {
+      setCravingError('Please enter a city name');
+      return;
+    }
     setCravingLoading(true);
     setCravingResult('');
     setCravingError(null); // Clear previous errors
     try {
       // Format model name as PROVIDER:model_name for backend
       const modelName = `${provider.toUpperCase()}:${model}`;
-      const { promise } = api.fun.cravings('', craving, modelName);
+      const { promise } = api.fun.cravings(trimmedCity, craving, modelName);
       const res = await promise;
       setCravingResult(res.recommendation);
       setCravingError(null); // Clear error on success
     } catch (e) {
-      // Ignore abort errors (request cancelled)
+      if (isTimeoutError(e)) {
+        setCravingError('The recommendation timed out. Please try again or pick a faster model.');
+        return;
+      }
+      // Ignore user-initiated cancellations
       if (isAbortError(e)) {
         return;
       }
@@ -396,6 +410,36 @@ export function FunTools() {
             }}>
               🎲 Can't decide what to eat? Tell us your preferences and we'll suggest something delicious!
             </p>
+          </div>
+
+          <div style={{ marginBottom: '20px' }}>
+            <label style={{ 
+              display: 'flex',
+              alignItems: 'center',
+              gap: '8px',
+              fontSize: '12px', 
+              fontWeight: 600,
+              marginBottom: '10px',
+              color: 'var(--text-primary)',
+              textTransform: 'uppercase',
+              letterSpacing: '0.5px'
+            }}>
+              <span style={{ fontSize: '16px' }}>📍</span>
+              <span>City</span>
+            </label>
+            <input 
+              type="text" 
+              value={cravingCity} 
+              onChange={e => {
+                setCravingCity(e.target.value);
+                setCravingError(null); // Clear error when input changes
+              }} 
+              placeholder="e.g., Tokyo, Paris, New York..."
+              style={{
+                fontSize: '16px',
+                fontWeight: 500
+              }}
+            />
           </div>
 
           <div style={{ marginBottom: '20px' }}>

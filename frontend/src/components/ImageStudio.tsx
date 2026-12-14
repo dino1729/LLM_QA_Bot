@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { api, isAbortError } from '../api';
+import { api, isAbortError, isTimeoutError } from '../api';
 
 interface ApiErrorShape {
   response?: {
@@ -10,6 +10,8 @@ interface ApiErrorShape {
   };
   message?: string;
 }
+
+const TIMEOUT_MESSAGE = 'The image service took too long to respond. Please try again.';
 
 export function ImageStudio() {
   const [mode, setMode] = useState('generate'); // generate | edit
@@ -66,7 +68,11 @@ export function ImageStudio() {
       const res = await promise;
       setImgUrl(`/api/files/${res.image_path}`);
     } catch (e) {
-      // Ignore abort errors (request cancelled)
+      // Timeouts get a message; user cancellations are ignored
+      if (isTimeoutError(e)) {
+        alert(TIMEOUT_MESSAGE);
+        return;
+      }
       if (isAbortError(e)) {
         return;
       }
@@ -84,7 +90,11 @@ export function ImageStudio() {
       const res = await promise;
       setEnhancedPrompt(res.enhanced_prompt);
     } catch (e) {
-      // Ignore abort errors (request cancelled)
+      // Timeouts get a message; user cancellations are ignored
+      if (isTimeoutError(e)) {
+        alert(TIMEOUT_MESSAGE);
+        return;
+      }
       if (isAbortError(e)) {
         return;
       }
@@ -103,7 +113,11 @@ export function ImageStudio() {
       setPrompt(res.prompt);
       setEnhancedPrompt('');
     } catch (e) {
-      // Ignore abort errors (request cancelled)
+      // Timeouts get a message; user cancellations are ignored
+      if (isTimeoutError(e)) {
+        alert(TIMEOUT_MESSAGE);
+        return;
+      }
       if (isAbortError(e)) {
         return;
       }
@@ -123,7 +137,11 @@ export function ImageStudio() {
         setEditFile(file);
         setEditFileUrl(res.file_path);
       } catch (e) {
-        // Ignore abort errors (request cancelled)
+        // Timeouts get a message; user cancellations are ignored
+        if (isTimeoutError(e)) {
+          alert(TIMEOUT_MESSAGE);
+          return;
+        }
         if (isAbortError(e)) {
           return;
         }
@@ -145,7 +163,11 @@ export function ImageStudio() {
           const res = await promise;
           setImgUrl(`/api/files/${res.image_path}`);
       } catch(e) {
-          // Ignore abort errors (request cancelled)
+          // Timeouts get a message; user cancellations are ignored
+          if (isTimeoutError(e)) {
+            alert(TIMEOUT_MESSAGE);
+            return;
+          }
           if (isAbortError(e)) {
             return;
           }

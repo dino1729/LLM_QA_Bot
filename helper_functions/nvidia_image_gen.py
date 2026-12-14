@@ -2,17 +2,27 @@
 NVIDIA NIM Image Generation
 Similar to menugen repository implementation
 Supports Stable Diffusion 3 via NVIDIA API
+
+Prompt enhancement and surprise prompts are text LLM calls and go through the
+unified client (see gptimage_tool.get_prompt_client); only the image API call
+is NVIDIA-specific.
 """
 
-import os
 import time
 import base64
 import traceback
 import requests
-from openai import OpenAI
 from config import config
+from helper_functions.gptimage_tool import get_prompt_client, unique_image_path
 
 DEBUG_LOG = False
+
+def _request_timeout() -> float:
+    try:
+        return float(getattr(config, "image_request_timeout_seconds", 180) or 180)
+    except (TypeError, ValueError):
+        return 180.0
+
 
 def debug_print(label, value):
     if DEBUG_LOG:
@@ -25,12 +35,6 @@ def prompt_enhancer_nvidia(original_prompt: str) -> str:
     """
     if DEBUG_LOG:
         print(f"[NVIDIA Enhancer] Original prompt: {original_prompt}")
-    
-    # Use NVIDIA API for prompt enhancement
-    client = OpenAI(
-        api_key=config.nvidia_api_key,
-        base_url=config.nvidia_base_url
-    )
     
     system_message = """You are an expert prompt engineer specializing in crafting detailed and effective prompts for AI image generation models. Enhance the user's input prompt to be more descriptive, vivid, and specific, maximizing the potential for a high-quality, relevant image. Consider adding details about style, composition, lighting, mood, and specific objects or characters mentioned. Keep the core subject matter intact. Respond only with the enhanced prompt, no preamble.
     
@@ -50,8 +54,7 @@ def prompt_enhancer_nvidia(original_prompt: str) -> str:
     You always promote ethical creativity, consent-respecting descriptions, and non-exploitative framing."""
     
     try:
-        response = client.chat.completions.create(
-            model=config.nvidia_text_model,
+        response = get_prompt_client().chat_completion(
             messages=[
                 {"role": "system", "content": system_message},
                 {"role": "user", "content": original_prompt}
@@ -59,7 +62,7 @@ def prompt_enhancer_nvidia(original_prompt: str) -> str:
             max_tokens=200,
             temperature=0.5
         )
-        enhanced_prompt = response.choices[0].message.content.strip()
+        enhanced_prompt = (response or "").strip()
         
         # Basic validation: ensure it's not empty and different enough
         if enhanced_prompt and enhanced_prompt.lower() != original_prompt.lower():
@@ -84,16 +87,10 @@ def generate_surprise_prompt_nvidia() -> str:
     if DEBUG_LOG:
         print("[DEBUG] Entered generate_surprise_prompt_nvidia")
     
-    client = OpenAI(
-        api_key=config.nvidia_api_key,
-        base_url=config.nvidia_base_url
-    )
-    
     system_message = """You are an AI assistant tasked with generating surprising, creative, and unexpected prompts for an AI image generation model. Your goal is to inspire the user with something they wouldn't normally think of. Combine unrelated concepts, imagine fantastical scenarios, or describe abstract ideas visually. Avoid clichés and common tropes. Respond only with the generated prompt, no preamble or explanation."""
     
     try:
-        response = client.chat.completions.create(
-            model=config.nvidia_text_model,
+        response = get_prompt_client().chat_completion(
             messages=[
                 {"role": "system", "content": system_message},
                 {"role": "user", "content": "Generate a surprising image prompt."}
@@ -101,7 +98,7 @@ def generate_surprise_prompt_nvidia() -> str:
             max_tokens=150,
             temperature=1.0  # Higher temperature for more creativity
         )
-        surprise_prompt = response.choices[0].message.content.strip()
+        surprise_prompt = (response or "").strip()
         
         if surprise_prompt:
             return surprise_prompt
@@ -131,11 +128,7 @@ def run_generate_nvidia(prompt: str | None = None, size: str = "1024x1024") -> s
     if prompt is None:
         prompt = "A futuristic cityscape at sunset, synthwave style"
     
-    # Define output directory
-    SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-    DATA_DIR = os.path.join(SCRIPT_DIR, "data")
-    os.makedirs(DATA_DIR, exist_ok=True)
-    out_path = os.path.join(DATA_DIR, "output_gen_nvidia.png")
+    out_path = unique_image_path("gen_nvidia")
     
     debug_print("NVIDIA Image Generation", f"Prompt: {prompt}, Size: {size}")
     
@@ -162,7 +155,7 @@ def run_generate_nvidia(prompt: str | None = None, size: str = "1024x1024") -> s
         debug_print("Starting image generation", "NVIDIA Stable Diffusion 3")
         t0 = time.time()
         
-        response = requests.post(invoke_url, headers=headers, json=payload)
+        response = requests.post(invoke_url, headers=headers, json=payload, timeout=_request_timeout())
         
         # Debug: print response details if there's an error
         if response.status_code != 200:
@@ -214,11 +207,7 @@ def run_edit_nvidia(image_path: str, prompt: str | None = None, size: str = "102
     if prompt is None:
         prompt = "Turn the subject into a cyberpunk character with neon lights"
     
-    # Define output directory
-    SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-    DATA_DIR = os.path.join(SCRIPT_DIR, "data")
-    os.makedirs(DATA_DIR, exist_ok=True)
-    out_path = os.path.join(DATA_DIR, "output_edit_nvidia.png")
+    out_path = unique_image_path("edit_nvidia")
     
     debug_print("NVIDIA Image Edit", f"Image: {image_path}, Prompt: {prompt}")
     
@@ -250,7 +239,7 @@ def run_edit_nvidia(image_path: str, prompt: str | None = None, size: str = "102
         debug_print("Starting image edit", "NVIDIA Stable Diffusion 3")
         t0 = time.time()
         
-        response = requests.post(invoke_url, headers=headers, json=payload)
+        response = requests.post(invoke_url, headers=headers, json=payload, timeout=_request_timeout())
         
         # Debug: print response details if there's an error
         if response.status_code != 200:

@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 import ReactMarkdown from 'react-markdown';
-import { api, isAbortError, type AnalyzeResponse, type CancellableApiCall } from '../api';
+import { api, isAbortError, isTimeoutError, type AnalyzeResponse, type CancellableApiCall } from '../api';
 
 export function DocumentQA() {
   const [subTab, setSubTab] = useState('video');
@@ -27,7 +27,7 @@ export function DocumentQA() {
 
   const showNotification = (message: string, type: 'success' | 'error' = 'success') => {
     setNotification({ message, type });
-    setTimeout(() => setNotification(null), 3000);
+    setTimeout(() => setNotification(null), type === 'error' ? 6000 : 3000);
   };
 
   // Fetch models when provider changes
@@ -122,12 +122,16 @@ export function DocumentQA() {
       const res = await apiCall.promise;
       setResult(res);
     } catch (e) {
-      // Ignore abort errors (request cancelled)
+      if (isTimeoutError(e)) {
+        showNotification('Processing timed out. Long videos or media can take a while; try a shorter source.', 'error');
+        return;
+      }
+      // Ignore user-initiated cancellations
       if (isAbortError(e)) {
         return;
       }
       console.error(e);
-      alert('Error processing: ' + e);
+      showNotification('Error processing: ' + (e instanceof Error ? e.message : String(e)), 'error');
     } finally {
       setLoading(false);
     }
@@ -175,7 +179,7 @@ export function DocumentQA() {
       if (askRequestIdRef.current !== requestId) return;
       setChatHistory(prev => {
         const updated = [...prev];
-        updated[updated.length - 1] = [userMessage, 'Error: ' + e];
+        updated[updated.length - 1] = [userMessage, 'Error: ' + (e instanceof Error ? e.message : String(e))];
         return updated;
       });
     } finally {
