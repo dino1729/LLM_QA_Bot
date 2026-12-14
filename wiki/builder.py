@@ -5,17 +5,23 @@ Composes the council, entity registry, page writer, and indexer
 into a unified pipeline. Handles the full ingest flow: entity extraction,
 page identification, council convening, page updates, and index maintenance.
 
-Thread safety: per-page file locks prevent concurrent write corruption
+Thread safety: a module-level lock serializes pipeline runs within a
+process, and per-page file locks prevent concurrent write corruption
 when newsletter cron and Telegram bot run simultaneously.
 """
-import json
+import hashlib
 import logging
+import threading
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
+
+# Serializes process_ingest/process_answer across threads in one process
+# (bot handlers run them via asyncio.to_thread).
+_PIPELINE_LOCK = threading.Lock()
 
 # Optional filelock - graceful fallback if not installed
 try:
@@ -41,10 +47,6 @@ class WikiUpdateResult:
     @property
     def success(self) -> bool:
         return len(self.pages_created) + len(self.pages_updated) > 0
-
-    @property
-    def total_pages_affected(self) -> int:
-        return len(self.pages_created) + len(self.pages_updated)
 
 
 class WikiBuilder:
@@ -118,6 +120,15 @@ class WikiBuilder:
             operation_type: ingest_link | ingest_newsletter | ingest_lesson
             dry_run: if True, don't write files, just return what would change
         """
+        with _PIPELINE_LOCK:
+            return self._process_ingest_locked(content, operation_type, dry_run)
+
+    def _process_ingest_locked(
+        self,
+        content: Any,
+        operation_type: str,
+        dry_run: bool,
+    ) -> WikiUpdateResult:
         import time
         start = time.monotonic()
         result = WikiUpdateResult(operation_type=operation_type)
@@ -147,14 +158,37 @@ class WikiBuilder:
             result.council_mode = "full"
 
             # Parse extracted entities
-            entity_output = session.get_output(
-                __import__("wiki.council", fromlist=["CouncilRole"]).CouncilRole.ENTITY_EXTRACTOR
-            )
-            extracted = []
-            if entity_output and entity_output.parsed:
-                extracted = entity_output.parsed.get("entities", [])
+            from wiki.council import CouncilRole
 
-            if not extracted:
+            entity_output = session.get_output(CouncilRole.ENTITY_EXTRACTOR)
+            parsed = entity_output.parsed if entity_output and isinstance(entity_output.parsed, dict) else {}
+            extracted = parsed.get("entities", [])
+            if not isinstance(extracted, list):
+                extracted = []
+            people_mentioned = parsed.get("people_mentioned", [])
+            if not isinstance(people_mentioned, list):
+                people_mentioned = []
+
+            # Resolve canonical slugs (skip malformed items, dedupe within this source)
+            resolved: List[Tuple[str, Dict[str, Any]]] = []
+            seen_slugs = set()
+            for entity in extracted:
+                if not isinstance(entity, dict):
+                    continue
+                name = str(entity.get("name") or "").strip()
+                if not name:
+                    continue
+                slug = self.registry.resolve(
+                    raw_name=name,
+                    entity_type=entity.get("type", "concept"),
+                    category=str(entity.get("category") or ""),
+                )
+                if slug in seen_slugs:
+                    continue
+                seen_slugs.add(slug)
+                resolved.append((slug, entity))
+
+            if not resolved:
                 logger.warning("No entities extracted from: %s", result.source_title)
                 # Still save raw content
                 if not dry_run:
@@ -162,15 +196,7 @@ class WikiBuilder:
                 result.errors.append("No entities extracted")
                 return result
 
-            # Resolve canonical slugs
-            entity_slugs = []
-            for entity in extracted:
-                slug = self.registry.resolve(
-                    raw_name=entity.get("name", ""),
-                    entity_type=entity.get("type", "concept"),
-                    category=entity.get("category", ""),
-                )
-                entity_slugs.append(slug)
+            entity_slugs = [slug for slug, _ in resolved]
             session.affected_entities = entity_slugs
 
             if dry_run:
@@ -178,6 +204,8 @@ class WikiBuilder:
                 result.pages_updated = [s for s in entity_slugs if self._page_exists(s)]
                 result.duration_seconds = time.monotonic() - start
                 return result
+
+            source_slug = self._raw_slug(source_text, source_metadata)
 
             # Step 7: For each affected entity, ask chairman to create/update
             # Pass slug|Display Name pairs so the chairman writes [[slug|Display Name]]
@@ -190,8 +218,9 @@ class WikiBuilder:
 
             created_paths = []
             updated_paths = []
+            today = date.today().isoformat()
 
-            for i, slug in enumerate(entity_slugs):
+            for slug, entity_info in resolved:
                 page_path = self.registry.get_page_path(slug, self.vault_root)
                 entity_entry = self.registry.get_entry(slug)
                 if not entity_entry:
@@ -206,7 +235,7 @@ class WikiBuilder:
                             existing_page_content=existing_content,
                             source_title=source_metadata.get("title", ""),
                             source_ref=source_metadata.get("source_ref", ""),
-                            source_slug=f"src-{slug}",
+                            source_slug=source_slug,
                             canonical_entities=canonical_names,
                         )
                         with self._page_lock(page_path):
@@ -215,23 +244,46 @@ class WikiBuilder:
                                 result.pages_updated.append(slug)
                     else:
                         # Create new page
-                        entity_info = extracted[i] if i < len(extracted) else {}
+                        from wiki.page_writer import PageMetadata
+
+                        tags = [
+                            str(t) for t in (entity_info.get("aliases") or [])
+                            if isinstance(t, (str, int, float)) and str(t).strip()
+                        ]
+                        people = [str(p) for p in people_mentioned if isinstance(p, (str, int, float))]
+                        confidence = "medium" if session.failed_count == 0 else "low"
+                        category = entity_entry.category or str(entity_info.get("category") or "")
                         page_content = self.council.call_chairman_create(
                             session=session,
                             entity_name=slug,
                             entity_type=entity_entry.entity_type,
                             display_name=entity_entry.display_name,
-                            category=entity_entry.category or entity_info.get("category", ""),
-                            tags=entity_info.get("aliases", []),
-                            people=entity_output.parsed.get("people_mentioned", [])
-                            if entity_output and entity_output.parsed
-                            else [],
+                            category=category,
+                            tags=tags,
+                            people=people,
                             source_count=1,
-                            confidence="medium" if session.failed_count == 0 else "low",
+                            confidence=confidence,
                             canonical_entities=canonical_names,
+                            source_slug=source_slug,
+                        )
+                        body = self.page_writer.clean_chairman_page(page_content)
+                        if body is None:
+                            result.errors.append(f"{slug}: chairman returned no usable page content")
+                            continue
+                        body = self.page_writer.ensure_source_link(body, source_slug)
+                        metadata = PageMetadata(
+                            title=entity_entry.display_name,
+                            entity_type=entity_entry.entity_type,
+                            category=category,
+                            tags=tuple(tags),
+                            sources=1,
+                            people=tuple(people),
+                            last_updated=today,
+                            confidence=confidence,
+                            created=today,
                         )
                         with self._page_lock(page_path):
-                            self.page_writer.create_page_from_full_markdown(page_path, page_content)
+                            self.page_writer.create_page(page_path, metadata, body)
                         created_paths.append(page_path)
                         result.pages_created.append(slug)
 
@@ -283,6 +335,15 @@ class WikiBuilder:
 
         Only called when citation_count >= auto_file_threshold.
         """
+        with _PIPELINE_LOCK:
+            return self._process_answer_locked(question, answer_text, sources)
+
+    def _process_answer_locked(
+        self,
+        question: str,
+        answer_text: str,
+        sources: List[str],
+    ) -> Optional[WikiUpdateResult]:
         from wiki.entities import slugify
         from wiki.page_writer import PageMetadata
 
@@ -306,6 +367,7 @@ class WikiBuilder:
             people=(),
             last_updated=date.today().isoformat(),
             confidence="high",
+            created=date.today().isoformat(),
         )
 
         body = (
@@ -337,10 +399,6 @@ class WikiBuilder:
         )
         logger.info("Auto-filed EDITH answer: %s", slug)
         return result
-
-    def get_stats(self) -> Dict[str, Any]:
-        """Get wiki statistics."""
-        return self.indexer._compute_stats()
 
     # ── Internal helpers ────────────────────────────────────────────────
 
@@ -416,31 +474,52 @@ class WikiBuilder:
 
         return "\n\n".join(summaries)
 
-    def _save_raw(self, source_text: str, metadata: Dict[str, str]) -> None:
-        """Save raw source content to vault/raw/articles/."""
+    @staticmethod
+    def _raw_slug(source_text: str, metadata: Dict[str, str]) -> str:
+        """
+        Unique, stable slug for a source's raw file (and its [[source]] link).
+
+        Title alone collides ("Unknown", repeated headlines), so append a short
+        hash. URLs key on the URL so re-ingesting the same link is idempotent;
+        everything else keys on source_ref plus text.
+        """
         from wiki.entities import slugify
+
+        title_slug = slugify(str(metadata.get("title") or "untitled"))[:80].strip("-") or "untitled"
+        source_ref = str(metadata.get("source_ref") or "").strip()
+        key = source_ref if "://" in source_ref else f"{source_ref}\n{source_text}"
+        digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:8]
+        return f"{title_slug}-{digest}"
+
+    def _save_raw(self, source_text: str, metadata: Dict[str, str]) -> str:
+        """Save raw source content to vault/raw/articles/. Returns the raw slug."""
+        import yaml
+
         from wiki.page_writer import _atomic_write
 
         raw_dir = self.vault_root / "raw" / "articles"
         raw_dir.mkdir(parents=True, exist_ok=True)
 
-        slug = slugify(metadata.get("title", "untitled"))
+        slug = self._raw_slug(source_text, metadata)
         raw_path = raw_dir / f"{slug}.md"
 
         # Don't overwrite existing raw files (immutable)
         if raw_path.exists():
-            return
+            return slug
 
-        content = (
-            f"---\n"
-            f"title: {metadata.get('title', 'Untitled')}\n"
-            f"source_type: {metadata.get('source_type', 'article')}\n"
-            f"source_ref: {metadata.get('source_ref', '')}\n"
-            f"ingested_at: {datetime.now().isoformat()}\n"
-            f"---\n\n"
-            f"{source_text}\n"
+        frontmatter = yaml.safe_dump(
+            {
+                "title": str(metadata.get("title") or "Untitled"),
+                "source_type": str(metadata.get("source_type") or "article"),
+                "source_ref": str(metadata.get("source_ref") or ""),
+                "ingested_at": datetime.now().isoformat(),
+            },
+            allow_unicode=True,
+            sort_keys=False,
         )
+        content = f"---\n{frontmatter.strip()}\n---\n\n{source_text}\n"
         _atomic_write(raw_path, content)
+        return slug
 
     def _page_lock(self, page_path: Path):
         """Get a file lock for a specific page."""
@@ -453,14 +532,11 @@ class WikiBuilder:
     def _ensure_vault_structure(self) -> None:
         """Create vault directory structure if it doesn't exist."""
         for subdir in [
-            "concepts",
-            "people",
-            "sources",
-            "analyses",
+            "wiki/concepts",
+            "wiki/entities",
+            "wiki/summaries",
             "raw/articles",
-            "raw/assets",
-            "schema/council_cache",
-            "schema/.locks",
+            "outputs/queries",
         ]:
             (self.vault_root / subdir).mkdir(parents=True, exist_ok=True)
 

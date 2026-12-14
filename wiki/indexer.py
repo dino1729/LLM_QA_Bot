@@ -2,7 +2,7 @@
 Wiki Indexer - maintains the llm-wiki skill index and operation logs.
 
 Manages: wiki/index.md and log/YYYYMMDD.md. Compatibility helpers for
-connections/timeline/overview write inside the skill layout instead of
+connections/timeline write inside the skill layout instead of
 recreating the older vault-level files.
 """
 import logging
@@ -47,7 +47,6 @@ class WikiIndexer:
     - log/YYYYMMDD.md: append-only daily operation log
     - wiki/concepts/knowledge-connections.md: named concept clusters
     - outputs/queries/wiki-growth-timeline.md: growth snapshots
-    - wiki/concepts/knowledge-overview.md: high-level synthesis
     """
 
     def __init__(self, vault_root: Path, page_writer: Optional[PageWriter] = None) -> None:
@@ -64,10 +63,6 @@ class WikiIndexer:
         return self.vault_root / "log"
 
     @property
-    def log_path(self) -> Path:
-        return self.log_dir / f"{datetime.now().strftime('%Y%m%d')}.md"
-
-    @property
     def connections_path(self) -> Path:
         return self.vault_root / "wiki" / "concepts" / "knowledge-connections.md"
 
@@ -75,34 +70,28 @@ class WikiIndexer:
     def timeline_path(self) -> Path:
         return self.vault_root / "outputs" / "queries" / "wiki-growth-timeline.md"
 
-    @property
-    def overview_path(self) -> Path:
-        return self.vault_root / "wiki" / "concepts" / "knowledge-overview.md"
-
     def update_index(
         self,
         updated_pages: Optional[List[Path]] = None,
         created_pages: Optional[List[Path]] = None,
     ) -> None:
         """
-        Update index.md with entries for changed/new pages.
+        Rebuild index.md from every generated page on disk.
 
-        For efficiency, only rewrites entries for specified pages.
-        If no pages specified, rebuilds the entire index.
+        The installed llm-wiki skill requires every generated page to appear
+        exactly once, so the index is always rebuilt from disk. Pages passed in
+        updated_pages/created_pages that live outside the scanned wiki folders
+        (e.g. auto-filed answers under outputs/queries/) are indexed too, along
+        with any outputs/queries pages already on disk.
         """
-        # The installed llm-wiki skill requires every generated page to appear
-        # exactly once. Rebuild from disk each time so incremental updates never
-        # drop pre-existing pages when the index format changes.
-        existing = {}
-        pages_to_index = self._scan_all_pages()
+        pages_to_index = set(self._scan_all_pages()) | set(self._scan_query_outputs())
+        for page_path in (updated_pages or []) + (created_pages or []):
+            if page_path.exists() and page_path.suffix == ".md":
+                pages_to_index.add(page_path)
+        pages_to_index.discard(self.index_path)
 
-        for page_path in pages_to_index:
-            if not page_path.exists():
-                # Page was deleted - remove from index
-                rel_path = self._relative_path(page_path)
-                existing.pop(rel_path, None)
-                continue
-
+        existing: Dict[str, IndexEntry] = {}
+        for page_path in sorted(pages_to_index):
             metadata = self.page_writer.read_page_metadata(page_path)
             if metadata is None:
                 continue
@@ -155,7 +144,7 @@ class WikiIndexer:
             details=details,
         )
 
-    def update_connections(self, new_links: Optional[List[tuple]] = None) -> None:
+    def update_connections(self) -> None:
         """
         Update wiki/concepts/knowledge-connections.md with concept clusters.
 
@@ -249,29 +238,6 @@ class WikiIndexer:
 
         logger.info("Updated wiki growth timeline: %d total pages", stats["total_pages"])
 
-    def _load_index_entries(self) -> Dict[str, IndexEntry]:
-        """Parse existing index.md into a dict keyed by relative path."""
-        entries = {}
-        if not self.index_path.exists():
-            return entries
-
-        content = self.index_path.read_text(encoding="utf-8")
-        # Parse lines like: - [Title](path) - summary (type, N sources)
-        pattern = re.compile(
-            r"^- \[(.+?)\]\((.+?)\) - (.+?) \((\w+), (\d+) sources?\)$",
-            re.MULTILINE,
-        )
-        for match in pattern.finditer(content):
-            title, rel_path, summary, entity_type, source_count = match.groups()
-            entries[rel_path] = IndexEntry(
-                title=title,
-                relative_path=rel_path,
-                one_line_summary=summary,
-                entity_type=entity_type,
-                source_count=int(source_count),
-            )
-        return entries
-
     def _write_index(self, entries: Dict[str, IndexEntry]) -> None:
         """Write wiki/index.md in the installed llm-wiki skill format."""
         lines = [
@@ -289,7 +255,10 @@ class WikiIndexer:
                 "entity": "entity",
                 "source": "summary",
                 "summary": "summary",
+                "analysis": "query",
             }.get(entry.entity_type, "concept")
+            if entry.relative_path.startswith("outputs/"):
+                kind = "query"
             by_type.setdefault(kind, []).append(entry)
 
         lines.append("\n## Concepts\n\n")
@@ -297,7 +266,7 @@ class WikiIndexer:
         if concepts:
             lines.append("### General\n")
             for entry in sorted(concepts, key=lambda e: e.title.lower()):
-                lines.append(f"- [[{entry.relative_path}|{entry.title}]] — {entry.one_line_summary}\n")
+                lines.append(_index_line(entry))
         else:
             lines.append("*(none yet)*\n")
 
@@ -305,7 +274,7 @@ class WikiIndexer:
         entities = by_type.get("entity", [])
         if entities:
             for entry in sorted(entities, key=lambda e: e.title.lower()):
-                lines.append(f"- [[{entry.relative_path}|{entry.title}]] — {entry.one_line_summary}\n")
+                lines.append(_index_line(entry))
         else:
             lines.append("*(none yet)*\n")
 
@@ -313,9 +282,15 @@ class WikiIndexer:
         summaries = by_type.get("summary", [])
         if summaries:
             for entry in sorted(summaries, key=lambda e: e.title.lower()):
-                lines.append(f"- [[{entry.relative_path}|{entry.title}]] — {entry.one_line_summary}\n")
+                lines.append(_index_line(entry))
         else:
             lines.append("*(none yet)*\n")
+
+        queries = by_type.get("query", [])
+        if queries:
+            lines.append("\n## Queries\n\n")
+            for entry in sorted(queries, key=lambda e: e.title.lower()):
+                lines.append(_index_line(entry))
 
         lines.append(
             "\n## Open Questions\n\n"
@@ -336,62 +311,91 @@ class WikiIndexer:
         pages.discard(self.index_path)
         return pages
 
+    def _scan_query_outputs(self) -> Set[Path]:
+        """Find filed query/analysis pages under outputs/queries/ (excluding generated timeline)."""
+        query_dir = self.vault_root / "outputs" / "queries"
+        if not query_dir.exists():
+            return set()
+        pages = set(query_dir.rglob("*.md"))
+        pages.discard(self.timeline_path)
+        return pages
+
     def _relative_path(self, page_path: Path) -> str:
         """Get wikilink path relative to wiki/ without the .md suffix."""
         try:
-            return str(page_path.relative_to(self.vault_root / "wiki").with_suffix(""))
+            return page_path.relative_to(self.vault_root / "wiki").with_suffix("").as_posix()
+        except ValueError:
+            pass
+        try:
+            # Pages outside wiki/ (e.g. outputs/queries/) use a vault-relative link
+            rel = page_path.relative_to(self.vault_root).with_suffix("").as_posix()
+            return rel
         except ValueError:
             return str(page_path.with_suffix(""))
 
     def _build_link_graph(self) -> Dict[str, Set[str]]:
-        """Build adjacency list of wikilinks between pages."""
+        """Build adjacency list of outgoing wikilinks between content pages.
+
+        Generated navigation pages (knowledge-connections.md) are excluded so
+        their links to every cluster member do not merge all clusters.
+        """
         graph: Dict[str, Set[str]] = {}
         wikilink_pattern = re.compile(r"\[\[([^\]|]+?)(?:\|[^\]]+?)?\]\]")
 
-        for page_path in self._scan_all_pages():
+        for page_path in sorted(self._scan_all_pages()):
+            if page_path == self.connections_path:
+                continue
             page_name = page_path.stem
             content = page_path.read_text(encoding="utf-8")
             links = set()
             for match in wikilink_pattern.finditer(content):
                 target = match.group(1).strip().lower().replace(" ", "-")
-                if target != page_name:
+                if "/" in target:
+                    target = target.rsplit("/", 1)[-1]
+                if target and target != page_name:
                     links.add(target)
             graph[page_name] = links
 
         return graph
 
     def _find_clusters(self, graph: Dict[str, Set[str]]) -> List[Dict]:
-        """Find connected components in the link graph."""
+        """Find connected components in the link graph (links treated as undirected)."""
+        undirected: Dict[str, Set[str]] = {node: set() for node in graph}
+        for node, links in graph.items():
+            for target in links:
+                if target in undirected:
+                    undirected[node].add(target)
+                    undirected[target].add(node)
+
         visited: Set[str] = set()
         clusters = []
 
-        for node in graph:
+        for node in sorted(undirected):
             if node in visited:
                 continue
             # BFS to find connected component
             component: Set[str] = set()
             queue = [node]
+            visited.add(node)
             while queue:
                 current = queue.pop(0)
-                if current in visited:
-                    continue
-                visited.add(current)
                 component.add(current)
-                for neighbor in graph.get(current, set()):
-                    if neighbor not in visited and neighbor in graph:
+                for neighbor in sorted(undirected[current]):
+                    if neighbor not in visited:
+                        visited.add(neighbor)
                         queue.append(neighbor)
 
             if len(component) >= 2:
-                # Name the cluster after the most-connected node
-                hub = max(component, key=lambda n: len(graph.get(n, set()) & component))
+                # Name the cluster after the most-connected node (ties: alphabetical)
+                hub = min(component, key=lambda n: (-len(undirected[n] & component), n))
                 clusters.append({
                     "name": hub.replace("-", " ").title() + " Cluster",
                     "members": sorted(component),
                     "theme": "",
                 })
 
-        # Sort by cluster size descending
-        clusters.sort(key=lambda c: len(c["members"]), reverse=True)
+        # Sort by cluster size descending, then name for stability
+        clusters.sort(key=lambda c: (-len(c["members"]), c["name"]))
         return clusters
 
     def _compute_stats(self) -> Dict:
@@ -426,3 +430,8 @@ class WikiIndexer:
         stats["total_pages"] = sum(stats[k] for k in ["concepts", "entities", "summaries"])
         stats["avg_sources"] = total_sources / concept_count if concept_count > 0 else 0
         return stats
+
+
+def _index_line(entry: IndexEntry) -> str:
+    """Render one index.md bullet in the llm-wiki skill format."""
+    return f"- [[{entry.relative_path}|{entry.title}]] — {entry.one_line_summary}\n"

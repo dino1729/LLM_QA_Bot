@@ -163,19 +163,8 @@ Use the following specialist analyses to write a complete page.
 {contradiction_finder_output}
 
 ## Page Template
-Write the page in this exact format (including the YAML frontmatter):
-
----
-title: {display_name}
-type: {entity_type}
-category: {category}
-tags: {tags}
-sources: {source_count}
-people: {people_list}
-last_updated: {date}
-confidence: {confidence}
-wiki_version: 1
----
+Write the page body in this exact format. Do NOT include YAML frontmatter and do
+NOT wrap the page in a code fence; frontmatter is generated automatically.
 
 # {display_name}
 
@@ -198,8 +187,7 @@ wiki_version: 1
 - Context where this concept applies
 
 ## Sources
-- [[source-slug-1]]
-- [[source-slug-2]]
+- [[{source_slug}]]
 
 Reconcile any naming conflicts between specialist outputs. Use canonical
 entities from this list (format is slug|Display Name, write as [[slug|Display Name]]):
@@ -284,25 +272,4 @@ Use piped wikilinks for cross-references: [[kebab-slug|Display Name]].
 Use canonical entities from this list (format is slug|Display Name): {canonical_entities}
 
 Today's date: {date}
-"""
-
-# ── Index Update ─────────────────────────────────────────────────────────
-
-INDEX_ENTRY_TEMPLATE = "- [{title}]({relative_path}) - {one_line_summary} ({entity_type}, {source_count} sources)"
-
-LOG_ENTRY_TEMPLATE = "{timestamp} | {operation} | {pages_affected} | {details}"
-
-# ── Lint Prompts ─────────────────────────────────────────────────────────
-
-LINT_CONTRADICTION_CHECK_USER = """Review these wiki pages for internal consistency.
-Flag any contradictions, outdated claims, or factual errors.
-
-Pages:
-{pages_content}
-
-For each issue found, provide:
-- Page: the page filename
-- Issue: description
-- Severity: high | medium | low
-- Suggested fix: brief recommendation
 """

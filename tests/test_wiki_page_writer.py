@@ -1,6 +1,5 @@
 """Tests for wiki.page_writer - PageWriter and page operations."""
 import pytest
-from pathlib import Path
 
 from wiki.page_writer import PageMetadata, PageWriter, _atomic_write
 
@@ -188,3 +187,185 @@ class TestAtomicWrite:
         path = tmp_path / "test.md"
         _atomic_write(path, "hello")
         assert not (tmp_path / "test.tmp").exists()
+
+
+class TestXmlDiffEscaping:
+    @pytest.fixture
+    def page(self, tmp_path):
+        path = tmp_path / "page.md"
+        path.write_text(SAMPLE_PAGE)
+        return path
+
+    @pytest.mark.parametrize("item", ["R&D spending drives growth", "[[a|A]] <-> [[b|B]]: analogy"])
+    def test_special_chars_in_items_do_not_break_parse(self, tmp_path, page, item):
+        writer = PageWriter(tmp_path)
+        diff = (
+            "<wiki_update><section name=\"Key Insights\">"
+            f"<add_item>{item}</add_item></section></wiki_update>"
+        )
+        assert writer.update_page(page, diff) is True
+        assert f"- {item}" in page.read_text()
+
+    def test_ampersand_in_section_attribute(self, tmp_path, page):
+        writer = PageWriter(tmp_path)
+        diff = '<wiki_update><section name="R&D Notes"><add_item>x</add_item></section></wiki_update>'
+        assert writer.update_page(page, diff) is True
+        assert "## R&D Notes" in page.read_text()
+
+
+class TestSectionAnchoring:
+    def test_subsection_named_sources_is_not_the_sources_section(self, tmp_path):
+        md = (
+            "---\ntitle: X\nsources: 1\n---\n# X\n\n## Connections\n\n### Sources\n- inner\n\n"
+            "## Sources\n- [[src-a]]\n"
+        )
+        path = tmp_path / "x.md"
+        path.write_text(md)
+        writer = PageWriter(tmp_path)
+        diff = '<wiki_update><section name="Sources"><add_item>[[src-b]]</add_item></section></wiki_update>'
+        writer.update_page(path, diff)
+        text = path.read_text()
+        sources_section = text.split("\n## Sources\n", 1)[1]
+        assert "[[src-b]]" in sources_section
+        assert text.index("[[src-b]]") > text.index("\n## Sources\n")
+
+    def test_section_end_found_without_blank_line(self, tmp_path):
+        md = "---\ntitle: X\n---\n# X\n\n## Key Insights\n## Sources\n- [[src-a]]\n"
+        path = tmp_path / "x.md"
+        path.write_text(md)
+        writer = PageWriter(tmp_path)
+        diff = '<wiki_update><section name="Key Insights"><add_item>new</add_item></section></wiki_update>'
+        writer.update_page(path, diff)
+        text = path.read_text()
+        insights = text.split("## Key Insights\n", 1)[1].split("## Sources", 1)[0]
+        assert "- new" in insights
+        assert "- [[src-a]]\n" == text.split("## Sources\n", 1)[1]
+
+    def test_missing_subsection_is_created(self, tmp_path):
+        path = tmp_path / "x.md"
+        path.write_text(SAMPLE_PAGE.replace("### Tensions\n- [[Active Trading]] - argues for market timing\n\n", ""))
+        writer = PageWriter(tmp_path)
+        diff = (
+            '<wiki_update><section name="Connections"><subsection name="Tensions">'
+            "<add_item>[[x|X]] - pulls the other way</add_item></subsection></section></wiki_update>"
+        )
+        assert writer.update_page(path, diff) is True
+        text = path.read_text()
+        connections = text.split("## Connections\n", 1)[1].split("\n## Sources", 1)[0]
+        assert "### Tensions\n- [[x|X]] - pulls the other way" in connections
+
+    def test_core_idea_summary_ignores_h3(self, tmp_path):
+        path = tmp_path / "x.md"
+        path.write_text("---\ntitle: X\n---\n### Core Idea\nwrong.\n\n## Core Idea\nRight one. More.\n")
+        assert PageWriter(tmp_path).get_one_line_summary(path) == "Right one."
+
+
+class TestFrontmatterTypeNormalization:
+    def _write(self, tmp_path, fm):
+        path = tmp_path / "x.md"
+        path.write_text(f"---\n{fm}\n---\n# X\n\n## Sources\n- [[a]]\n- [[b]]\n")
+        return path
+
+    def test_list_sources_and_scalar_tags(self, tmp_path):
+        path = self._write(tmp_path, "title: X\nsources: [a]\ntags: ai\npeople: Ada Lovelace")
+        writer = PageWriter(tmp_path)
+        diff = (
+            "<wiki_update><update_frontmatter><sources>INCREMENT by 1</sources>"
+            "<tags>ADD ml</tags><people>ADD Addison Lee</people></update_frontmatter></wiki_update>"
+        )
+        assert writer.update_page(path, diff) is True
+        meta = writer.read_page_metadata(path)
+        assert meta.tags == ("ai", "ml")
+        assert meta.people == ("Ada Lovelace", "Addison Lee")
+
+    def test_increment_matches_sources_section(self, tmp_path):
+        path = self._write(tmp_path, "title: X\nsources: 5")
+        writer = PageWriter(tmp_path)
+        diff = "<wiki_update><update_frontmatter><sources>INCREMENT by 1</sources></update_frontmatter></wiki_update>"
+        writer.update_page(path, diff)
+        assert writer.read_page_metadata(path).sources == 2
+
+
+class TestReadPageMetadataMalformed:
+    @pytest.mark.parametrize(
+        "fm",
+        [
+            "title: X\ntags:",
+            "title: 1984\ntype: concept",
+            "title: Yes",
+            "title: Null",
+            "title: X\ntags: [ai, 2024]",
+            "title: X\nsources: many",
+            "title: X\ncategory: 2024\nwiki_version: two",
+        ],
+    )
+    def test_coerces_types(self, tmp_path, fm):
+        path = tmp_path / "page.md"
+        path.write_text(f"---\n{fm}\n---\n# Body\n")
+        meta = PageWriter(tmp_path).read_page_metadata(path)
+        assert meta is not None
+        assert isinstance(meta.title, str) and meta.title
+        assert isinstance(meta.category, str)
+        assert all(isinstance(t, str) for t in meta.tags)
+        assert isinstance(meta.sources, int)
+        assert isinstance(meta.wiki_version, int)
+
+    def test_numeric_tags_become_strings(self, tmp_path):
+        path = tmp_path / "page.md"
+        path.write_text("---\ntitle: X\ntags: [ai, 2024]\n---\n")
+        assert PageWriter(tmp_path).read_page_metadata(path).tags == ("ai", "2024")
+
+    def test_null_title_falls_back_to_stem(self, tmp_path):
+        path = tmp_path / "my-page.md"
+        path.write_text("---\ntitle: Null\n---\n")
+        assert PageWriter(tmp_path).read_page_metadata(path).title == "my-page"
+
+    @pytest.mark.parametrize("fm", ["just a string", "- a\n- b"])
+    def test_non_mapping_frontmatter_returns_none(self, tmp_path, fm):
+        path = tmp_path / "page.md"
+        path.write_text(f"---\n{fm}\n---\n# Body\n")
+        assert PageWriter(tmp_path).read_page_metadata(path) is None
+
+
+class TestCleanChairmanPage:
+    def test_strips_fence_and_frontmatter(self):
+        body = PageWriter.clean_chairman_page(
+            "```markdown\n---\ntitle: A: B\n---\n# A\n\n## Core Idea\nX.\n```"
+        )
+        assert body == "# A\n\n## Core Idea\nX."
+
+    @pytest.mark.parametrize("raw", ["", "\n", "# Title only", "```\n```"])
+    def test_rejects_empty_or_sectionless(self, raw):
+        assert PageWriter.clean_chairman_page(raw) is None
+
+    def test_render_frontmatter_quotes_colon_titles(self, tmp_path):
+        import yaml
+        fm = PageWriter(tmp_path).render_frontmatter(
+            PageMetadata(title="Thinking: Fast and Slow", entity_type="concept", category="psychology")
+        )
+        data = yaml.safe_load(fm.strip().strip("-"))
+        assert data["title"] == "Thinking: Fast and Slow"
+        assert data["created"] and data["last_updated"]
+
+
+class TestAtomicWriteConcurrency:
+    def test_concurrent_writers_do_not_collide(self, tmp_path):
+        import threading
+        path = tmp_path / "page.md"
+        errors = []
+
+        def worker(i):
+            try:
+                for _ in range(50):
+                    _atomic_write(path, f"writer {i}\n")
+            except Exception as exc:  # pragma: no cover - failure path
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert not errors
+        assert path.read_text().startswith("writer ")
+        assert not list(tmp_path.glob("*.tmp"))

@@ -4,7 +4,7 @@ Wiki statistics for /wikistats command and monitoring.
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Dict, List
 
 from wiki.page_writer import PageWriter
 

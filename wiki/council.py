@@ -14,7 +14,6 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from wiki.prompts import (
@@ -80,10 +79,6 @@ class CouncilSession:
     created_at: datetime = field(default_factory=datetime.now)
     affected_entities: List[str] = field(default_factory=list)
     council_mode: str = "full"
-
-    @property
-    def successful_outputs(self) -> List[CouncilOutput]:
-        return [o for o in self.outputs if not o.failed]
 
     @property
     def failed_count(self) -> int:
@@ -198,8 +193,12 @@ class LLMCouncil:
             entity_list = ""
             if entity_output.parsed:
                 entities = entity_output.parsed.get("entities", [])
+                if not isinstance(entities, list):
+                    entities = []
                 entity_list = "\n".join(
-                    f"- {e.get('name', '')} ({e.get('type', '')})" for e in entities
+                    f"- {e.get('name', '')} ({e.get('type', '')})"
+                    for e in entities
+                    if isinstance(e, dict)
                 )
             cross_output = self._call_member(
                 CouncilRole.CROSS_CONNECTOR,
@@ -233,8 +232,9 @@ class LLMCouncil:
         confidence: str,
         canonical_entities: List[str],
         today: str = "",
+        source_slug: str = "",
     ) -> str:
-        """Ask the chairman to create a new wiki page from council outputs."""
+        """Ask the chairman to create a new wiki page body from council outputs."""
         from datetime import date as date_type
 
         today = today or date_type.today().isoformat()
@@ -250,6 +250,7 @@ class LLMCouncil:
             source_count=source_count,
             confidence=confidence,
             date=today,
+            source_slug=source_slug or "source",
             entity_extractor_output=_get_output_text(session, CouncilRole.ENTITY_EXTRACTOR),
             prose_synthesizer_output=_get_output_text(session, CouncilRole.PROSE_SYNTHESIZER),
             cross_connector_output=_get_output_text(session, CouncilRole.CROSS_CONNECTOR),
@@ -452,32 +453,6 @@ class LLMCouncil:
         )
         return response or ""
 
-    def cache_session(self, session: CouncilSession, cache_dir: Path) -> Path:
-        """Cache a council session for recovery after chairman failure."""
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        timestamp = session.created_at.strftime("%Y%m%d_%H%M%S")
-        cache_path = cache_dir / f"session_{timestamp}.json"
-
-        data = {
-            "source_metadata": session.source_metadata,
-            "council_mode": session.council_mode,
-            "created_at": session.created_at.isoformat(),
-            "outputs": [
-                {
-                    "role": o.role.value,
-                    "model_name": o.model_name,
-                    "content": o.content,
-                    "failed": o.failed,
-                    "error": o.error,
-                    "duration_seconds": o.duration_seconds,
-                }
-                for o in session.outputs
-            ],
-        }
-        cache_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-        logger.info("Cached council session to %s", cache_path)
-        return cache_path
-
 
 def _get_output_text(session: CouncilSession, role: CouncilRole) -> str:
     """Get the text output from a council member, or a placeholder if failed."""
@@ -502,21 +477,17 @@ def _safe_parse_json(text: str) -> Optional[Dict]:
             lines = lines[:-1]
         cleaned = "\n".join(lines)
 
-    # Try to find a JSON object
+    # Decode the first JSON object; raw_decode respects strings, so braces
+    # inside values (e.g. "Set notation {") do not confuse extraction.
+    decoder = json.JSONDecoder()
     start = cleaned.find("{")
-    if start == -1:
-        return None
-
-    # Find matching closing brace
-    depth = 0
-    for i in range(start, len(cleaned)):
-        if cleaned[i] == "{":
-            depth += 1
-        elif cleaned[i] == "}":
-            depth -= 1
-            if depth == 0:
-                try:
-                    return json.loads(cleaned[start : i + 1])
-                except json.JSONDecodeError:
-                    return None
+    while start != -1:
+        try:
+            obj, _ = decoder.raw_decode(cleaned, start)
+        except json.JSONDecodeError:
+            start = cleaned.find("{", start + 1)
+            continue
+        if isinstance(obj, dict):
+            return obj
+        start = cleaned.find("{", start + 1)
     return None

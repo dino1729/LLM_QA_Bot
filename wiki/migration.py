@@ -13,8 +13,6 @@ from datetime import date
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from wiki.council import CouncilRole
-
 logger = logging.getLogger(__name__)
 
 _PAGE_BREAK = "===PAGE_BREAK==="
@@ -52,13 +50,37 @@ class BulkMigrator:
         self.migration_log_path = self.vault_root / "raw" / "refs" / "legacy-schema" / "migration_log.json"
         self._migration_state = self._load_state()
 
+    def _batch_size(self, explicit: Optional[int], config_key: str, default: int) -> int:
+        """Explicit batch size wins; otherwise use the wiki config value."""
+        value = explicit if explicit is not None else getattr(self.builder.config, config_key, default)
+        try:
+            return max(1, int(value))
+        except (TypeError, ValueError):
+            return default
+
+    def _mark_completed(self, state_key: str, count: int, had_errors: bool, dry_run: bool) -> None:
+        """Record a finished category. Dry runs and failed runs leave state untouched
+        so a later real run (or retry) still processes the category."""
+        if dry_run:
+            return
+        if had_errors:
+            logger.warning("Not marking %s completed: errors occurred", state_key)
+            return
+        self._migration_state[state_key] = {
+            "completed": True,
+            "timestamp": date.today().isoformat(),
+            "count": count,
+        }
+        self._save_state()
+
     def migrate_lessons(
         self,
-        batch_size: int = 10,
+        batch_size: Optional[int] = None,
         category_filter: Optional[str] = None,
         dry_run: bool = False,
     ) -> MigrationReport:
         """Migrate lessons from the Memory Palace lessons_index."""
+        batch_size = self._batch_size(batch_size, "wiki_migration_lessons_batch_size", 10)
         report = MigrationReport(source="lessons")
         start = time.monotonic()
 
@@ -82,6 +104,7 @@ class BulkMigrator:
                     logger.info("Skipping already-migrated category: %s", category)
                     continue
 
+                errors_before = len(report.errors)
                 # Process in batches
                 for i in range(0, len(lessons), batch_size):
                     batch = lessons[i:i + batch_size]
@@ -113,13 +136,9 @@ class BulkMigrator:
                         logger.exception("Batch %d failed for %s", batch_num, category)
                         report.errors.append(f"{category} batch {batch_num}: {e}")
 
-                # Mark category as migrated
-                self._migration_state[state_key] = {
-                    "completed": True,
-                    "timestamp": date.today().isoformat(),
-                    "count": len(lessons),
-                }
-                self._save_state()
+                self._mark_completed(
+                    state_key, len(lessons), len(report.errors) > errors_before, dry_run
+                )
 
         except Exception as e:
             logger.exception("Lesson migration failed")
@@ -130,11 +149,12 @@ class BulkMigrator:
 
     def migrate_archive(
         self,
-        batch_size: int = 5,
+        batch_size: Optional[int] = None,
         domain_filter: Optional[str] = None,
         dry_run: bool = False,
     ) -> MigrationReport:
         """Migrate articles from the Knowledge Archive."""
+        batch_size = self._batch_size(batch_size, "wiki_migration_archive_batch_size", 5)
         report = MigrationReport(source="archive")
         start = time.monotonic()
 
@@ -157,6 +177,7 @@ class BulkMigrator:
                     logger.info("Skipping already-migrated domain: %s", domain)
                     continue
 
+                errors_before = len(report.errors)
                 for i in range(0, len(articles), batch_size):
                     batch = articles[i:i + batch_size]
 
@@ -177,12 +198,9 @@ class BulkMigrator:
                             report.errors.append(f"archive {article.get('title', '?')}: {e}")
                     report.batches_processed += 1
 
-                self._migration_state[state_key] = {
-                    "completed": True,
-                    "timestamp": date.today().isoformat(),
-                    "count": len(articles),
-                }
-                self._save_state()
+                self._mark_completed(
+                    state_key, len(articles), len(report.errors) > errors_before, dry_run
+                )
 
         except Exception as e:
             logger.exception("Archive migration failed")
@@ -193,10 +211,11 @@ class BulkMigrator:
 
     def migrate_link_memories(
         self,
-        batch_size: int = 5,
+        batch_size: Optional[int] = None,
         dry_run: bool = False,
     ) -> MigrationReport:
         """Migrate link memories from the litellm embedding store."""
+        batch_size = self._batch_size(batch_size, "wiki_migration_link_memory_batch_size", 5)
         report = MigrationReport(source="link_memories")
         start = time.monotonic()
 
@@ -230,12 +249,7 @@ class BulkMigrator:
                         report.errors.append(f"link {memory.get('title', '?')}: {e}")
                 report.batches_processed += 1
 
-            self._migration_state[state_key] = {
-                "completed": True,
-                "timestamp": date.today().isoformat(),
-                "count": len(memories),
-            }
-            self._save_state()
+            self._mark_completed(state_key, len(memories), bool(report.errors), dry_run)
 
         except Exception as e:
             logger.exception("Link memory migration failed")
@@ -274,7 +288,7 @@ class BulkMigrator:
                 for s in existing_slugs[:100]
                 if self.builder.registry.get_entry(s)
             ],
-            council_mode="migration",
+            council_mode=getattr(self.builder.config, "wiki_migration_council_mode", "migration"),
         )
 
         # Ask chairman to create pages from the batch
@@ -293,6 +307,10 @@ class BulkMigrator:
         )
 
         # Parse the chairman's output into individual pages
+        from wiki.page_writer import PageMetadata, PageWriter
+
+        today = date.today().isoformat()
+        created_paths: List[Path] = []
         pages = chairman_output.split(_PAGE_BREAK)
         for page_content in pages:
             page_content = page_content.strip()
@@ -302,10 +320,10 @@ class BulkMigrator:
             try:
                 # Extract title from frontmatter or first heading
                 title = self._extract_title(page_content)
-                if not title:
+                body = PageWriter.clean_chairman_page(page_content)
+                if not title or body is None:
                     continue
 
-                from wiki.entities import slugify
                 slug = self.builder.registry.resolve(
                     raw_name=title,
                     entity_type="concept",
@@ -317,9 +335,18 @@ class BulkMigrator:
                     # Page already exists from earlier batch - skip for now
                     updated += 1
                 else:
-                    self.builder.page_writer.create_page_from_full_markdown(
-                        page_path, page_content
+                    entry = self.builder.registry.get_entry(slug)
+                    metadata = PageMetadata(
+                        title=entry.display_name if entry else title,
+                        entity_type=entry.entity_type if entry else "concept",
+                        category=category,
+                        sources=len(lessons),
+                        last_updated=today,
+                        confidence="low",
+                        created=today,
                     )
+                    self.builder.page_writer.create_page(page_path, metadata, body)
+                    created_paths.append(page_path)
                     created += 1
 
             except Exception as e:
@@ -328,13 +355,8 @@ class BulkMigrator:
         # Save registry after batch
         self.builder.registry.save()
 
-        # Update index for created pages
-        created_paths = []
-        for subdir in ["concepts", "people", "sources"]:
-            dir_path = self.vault_root / subdir
-            if dir_path.exists():
-                created_paths.extend(dir_path.glob("*.md"))
-        self.builder.indexer.update_index(created_pages=created_paths)
+        if created_paths:
+            self.builder.indexer.update_index()
 
         return created, updated, errors
 
@@ -343,13 +365,20 @@ class BulkMigrator:
         import re
         import yaml as yaml_mod
 
+        page_content = page_content.strip()
+        fence = re.match(r"^```[\w-]*[ \t]*\n(.*?)\n?```[ \t]*$", page_content, re.DOTALL)
+        if fence:
+            page_content = fence.group(1).strip()
+
         # Try frontmatter
         fm_match = re.match(r"^---\n(.*?)\n---", page_content, re.DOTALL)
         if fm_match:
             try:
                 data = yaml_mod.safe_load(fm_match.group(1))
-                if data and "title" in data:
-                    return data["title"]
+                if isinstance(data, dict) and data.get("title") is not None:
+                    title = str(data["title"]).strip()
+                    if title:
+                        return title
             except Exception:
                 pass
 
@@ -360,40 +389,68 @@ class BulkMigrator:
 
         return None
 
+    @staticmethod
+    def _read_vector_store(index_folder: str) -> Dict[str, Dict]:
+        """Read a SimpleVectorStore vector_store.json ({id: {text, metadata, embedding}})."""
+        store_path = Path(index_folder) / "vector_store.json"
+        if not store_path.exists():
+            logger.info("No vector store at %s", store_path)
+            return {}
+        try:
+            data = json.loads(store_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            logger.exception("Failed to read vector store %s", store_path)
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        return {
+            doc_id: entry
+            for doc_id, entry in data.items()
+            if isinstance(entry, dict) and isinstance(entry.get("text"), str)
+        }
+
+    @staticmethod
+    def _index_folder(attr: str, default: str) -> str:
+        try:
+            from config import config as app_config
+            return getattr(app_config, attr, None) or default
+        except Exception:
+            return default
+
     def _load_lessons(self) -> Dict[str, List[Dict]]:
-        """Load lessons from the Memory Palace docstore, grouped by category."""
-        import os
+        """Load lessons from the Memory Palace vector store, grouped by category."""
         lessons_by_category: Dict[str, List[Dict]] = {}
 
-        # Try loading from the LlamaIndex docstore
-        docstore_path = Path("./memory_palace/lessons_index/docstore.json")
-        if docstore_path.exists():
-            data = json.loads(docstore_path.read_text(encoding="utf-8"))
-            doc_store = data.get("docstore/data", data.get("docstore", {}))
-
-            for doc_id, doc_data in doc_store.items():
-                if isinstance(doc_data, dict):
-                    # Handle both direct and nested formats
-                    node = doc_data.get("__data__", doc_data)
-                    text = node.get("text", "")
-                    metadata = node.get("metadata", {})
-                    category = metadata.get("category", "observations")
-
-                    lessons_by_category.setdefault(category, []).append({
-                        "distilled_text": text,
-                        "source": metadata.get("source", "migration"),
-                        "category": category,
-                        "tags": metadata.get("tags", []),
-                    })
+        index_folder = self._index_folder(
+            "memory_palace_index_folder", "./memory_palace/lessons_index"
+        )
+        for entry in self._read_vector_store(index_folder).values():
+            metadata = entry.get("metadata") or {}
+            if not isinstance(metadata, dict):
+                metadata = {}
+            is_forgotten = metadata.get("is_forgotten", False)
+            if is_forgotten is True or str(is_forgotten).lower() == "true":
+                continue
+            category = metadata.get("category") or "observations"
+            raw_tags = metadata.get("tags", [])
+            if isinstance(raw_tags, str):
+                raw_tags = [t.strip() for t in raw_tags.split(",") if t.strip()]
+            lessons_by_category.setdefault(category, []).append({
+                "distilled_text": entry["text"],
+                "source": metadata.get("source", "migration"),
+                "category": category,
+                "tags": raw_tags,
+            })
 
         # Fallback: load from seed JSON files
         if not lessons_by_category:
-            for json_file in Path("./memory_palace").glob("*.json"):
+            seed_root = Path(Path(index_folder).parent)
+            for json_file in seed_root.glob("*.json"):
                 if json_file.name in ("shown_history.json",):
                     continue
                 try:
                     data = json.loads(json_file.read_text(encoding="utf-8"))
-                    if "categories" in data:
+                    if isinstance(data, dict) and isinstance(data.get("categories"), dict):
                         for cat, items in data["categories"].items():
                             for item in items:
                                 lessons_by_category.setdefault(cat, []).append({
@@ -401,33 +458,28 @@ class BulkMigrator:
                                     "source": data.get("source", json_file.stem),
                                     "category": cat,
                                 })
-                except (json.JSONDecodeError, KeyError):
+                except (json.JSONDecodeError, KeyError, TypeError, OSError):
                     continue
 
         return lessons_by_category
 
     def _load_archive_entries(self) -> Dict[str, List[Dict]]:
-        """Load archive entries grouped by source domain."""
+        """Load Knowledge Archive entries grouped by source domain."""
         articles_by_domain: Dict[str, List[Dict]] = {}
-        docstore_path = Path("./memory_palace/archive_index/docstore.json")
-
-        if docstore_path.exists():
-            data = json.loads(docstore_path.read_text(encoding="utf-8"))
-            doc_store = data.get("docstore/data", data.get("docstore", {}))
-
-            for doc_id, doc_data in doc_store.items():
-                if isinstance(doc_data, dict):
-                    node = doc_data.get("__data__", doc_data)
-                    text = node.get("text", "")
-                    metadata = node.get("metadata", {})
-                    domain = metadata.get("source_domain", "unknown")
-
-                    articles_by_domain.setdefault(domain, []).append({
-                        "text": text,
-                        "title": metadata.get("title", "Unknown"),
-                        "source_type": "article",
-                        "source_ref": metadata.get("url", ""),
-                    })
+        index_folder = self._index_folder(
+            "knowledge_archive_index_folder", "./memory_palace/archive_index"
+        )
+        for entry in self._read_vector_store(index_folder).values():
+            metadata = entry.get("metadata") or {}
+            if not isinstance(metadata, dict):
+                metadata = {}
+            domain = metadata.get("source_domain") or "unknown"
+            articles_by_domain.setdefault(domain, []).append({
+                "text": entry["text"],
+                "title": metadata.get("title") or "Unknown",
+                "source_type": "article",
+                "source_ref": metadata.get("url", ""),
+            })
 
         return articles_by_domain
 

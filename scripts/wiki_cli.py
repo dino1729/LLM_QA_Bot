@@ -86,7 +86,7 @@ def cmd_migrate(args: argparse.Namespace) -> int:
         print(f"  Time: {elapsed:.1f}s")
 
         if report.errors:
-            print(f"  Error details:")
+            print("  Error details:")
             for err in report.errors[:10]:
                 print(f"    - {err}")
 
@@ -138,12 +138,16 @@ def cmd_backup(args: argparse.Namespace) -> int:
     keep_n = wc.wiki_backup_keep_last_n
 
     backup = WikiBackup(vault_root, backup_dir, keep_n)
-    tarball = backup.create_tarball()
-    size_mb = tarball.stat().st_size / (1024 * 1024)
+    try:
+        tarball = backup.create_tarball()
+        size_mb = tarball.stat().st_size / (1024 * 1024)
+    except OSError as e:
+        print(f"Backup failed: {e}")
+        return 1
     print(f"Backup created: {tarball} ({size_mb:.1f} MB)")
 
     existing = backup.list_backups()
-    print(f"Total backups: {len(existing)} (keeping last {keep_n})")
+    print(f"Total backups: {len(existing)} (keeping last {backup.keep_last_n})")
     return 0
 
 
@@ -158,7 +162,7 @@ def cmd_stats(args: argparse.Namespace) -> int:
 
 
 def cmd_rebuild_index(args: argparse.Namespace) -> int:
-    """Rebuild index.md, CONNECTIONS.md, and TIMELINE.md from scratch."""
+    """Rebuild wiki/index.md, knowledge-connections.md, and the growth timeline."""
     from wiki import get_wiki_builder
 
     builder = get_wiki_builder()
@@ -169,10 +173,10 @@ def cmd_rebuild_index(args: argparse.Namespace) -> int:
     print("Rebuilding index.md...")
     builder.indexer.update_index()
 
-    print("Rebuilding CONNECTIONS.md...")
+    print("Rebuilding knowledge-connections.md...")
     builder.indexer.update_connections()
 
-    print("Updating TIMELINE.md...")
+    print("Updating wiki-growth-timeline.md...")
     builder.indexer.update_timeline()
 
     print("Done.")
@@ -190,7 +194,7 @@ def cmd_ingest(args: argparse.Namespace) -> int:
 
     # Extract article content
     try:
-        from helper_functions.link_ingestion import extract_article, extract_takeaways
+        from helper_functions.link_ingestion import extract_article
         content = extract_article(args.url)
         print(f"Extracted: {content.title} ({content.word_count} words)")
     except Exception as e:
@@ -221,7 +225,12 @@ def main() -> int:
     p_migrate = subparsers.add_parser("migrate", help="Bulk migrate Palace data to wiki")
     p_migrate.add_argument("--source", choices=["lessons", "archive", "links"])
     p_migrate.add_argument("--all", action="store_true", help="Migrate all sources")
-    p_migrate.add_argument("--batch-size", type=int, default=10)
+    p_migrate.add_argument(
+        "--batch-size",
+        type=int,
+        default=None,
+        help="Override the per-source batch size from wiki.migration in config.yml",
+    )
     p_migrate.add_argument("--category", help="Filter lessons by category")
     p_migrate.add_argument("--domain", help="Filter archive by source domain")
     p_migrate.add_argument("--dry-run", action="store_true")
