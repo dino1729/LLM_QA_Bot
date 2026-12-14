@@ -13,6 +13,7 @@ import re
 import socket
 import time
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -108,6 +109,14 @@ def _config_value(name: str, default):
 def _report(progress: ProgressCallback, message: str) -> None:
     if progress:
         progress(message)
+
+
+def _max_workers(item_count: int) -> int:
+    """Bound concurrent LLM calls by config and by the amount of work."""
+    configured = _config_value("max_parallel_requests", 6)
+    if not isinstance(configured, int) or configured < 1:
+        configured = 1
+    return max(1, min(configured, item_count))
 
 
 def canonicalize_url(url: str) -> str:
@@ -638,9 +647,9 @@ def curate_proposed_lessons(
         raise LinkIngestionError("No readable source text was available for curation.")
 
     per_chunk = min(8, max(3, math.ceil((target * 1.5) / len(chunks))))
-    candidates = []
-    for index, chunk in enumerate(chunks, 1):
-        _report(progress, f"Extracting candidates from section {index}/{len(chunks)}")
+    total = len(chunks)
+
+    def map_chunk(index: int, chunk: str) -> List[dict]:
         chunk_content = ExtractedContent(
             text=chunk,
             title=content.title,
@@ -648,9 +657,25 @@ def curate_proposed_lessons(
             source_ref=content.source_ref,
             word_count=len(chunk.split()),
         )
-        locator = _chunk_locator(chunk, index, len(chunks))
-        for takeaway in extract_takeaways(chunk_content, per_chunk, map_tier):
-            candidates.append({"text": takeaway, "source_locator": locator})
+        locator = _chunk_locator(chunk, index, total)
+        return [
+            {"text": takeaway, "source_locator": locator}
+            for takeaway in extract_takeaways(chunk_content, per_chunk, map_tier)
+        ]
+
+    # Sections are independent, so extract them concurrently. Results are
+    # collected in section order so candidate ordering stays deterministic.
+    _report(progress, f"Extracting candidates from {total} section(s)")
+    with ThreadPoolExecutor(max_workers=_max_workers(total)) as executor:
+        futures = [
+            executor.submit(map_chunk, index, chunk)
+            for index, chunk in enumerate(chunks, 1)
+        ]
+        candidates = []
+        for done, future in enumerate(futures, 1):
+            candidates.extend(future.result())
+            if total > 1:
+                _report(progress, f"Extracted candidates from {done}/{total} sections")
     if not candidates:
         raise LinkIngestionError("No useful lesson candidates could be extracted.")
 
@@ -696,11 +721,10 @@ CANDIDATES:
 
     if len(proposed) < target:
         seen = {lesson.distilled_text.lower() for lesson in proposed}
-        for candidate in candidates:
-            if len(proposed) >= target:
-                break
+
+        def distill_candidate(candidate: dict) -> Optional[ProposedLesson]:
             result = distill_lesson(candidate["text"], model_tier=reduce_tier)
-            lesson = _normalize_proposed_lesson(
+            return _normalize_proposed_lesson(
                 {
                     "distilled_text": result.distilled_text,
                     "category": result.suggested_category,
@@ -709,9 +733,20 @@ CANDIDATES:
                 },
                 model_name,
             )
-            if lesson and lesson.distilled_text.lower() not in seen:
-                proposed.append(lesson)
-                seen.add(lesson.distilled_text.lower())
+
+        # Distill fallback candidates in parallel waves sized to the remaining
+        # shortfall, so we never fire far more LLM calls than we can use.
+        remaining = list(candidates)
+        with ThreadPoolExecutor(max_workers=_max_workers(len(remaining))) as executor:
+            while remaining and len(proposed) < target:
+                wave_size = min(len(remaining), max(target - len(proposed), _max_workers(len(remaining))))
+                wave, remaining = remaining[:wave_size], remaining[wave_size:]
+                for lesson in executor.map(distill_candidate, wave):
+                    if len(proposed) >= target:
+                        break
+                    if lesson and lesson.distilled_text.lower() not in seen:
+                        proposed.append(lesson)
+                        seen.add(lesson.distilled_text.lower())
 
     return proposed, len(chunks)
 
@@ -870,7 +905,7 @@ def filter_duplicate_lessons(
     db: Optional[MemoryPalaceDB],
 ) -> tuple[List[ProposedLesson], int]:
     """Remove exact intra-batch and configured semantic store duplicates."""
-    unique = []
+    candidates = []
     skipped = 0
     seen = set()
     for lesson in lessons:
@@ -879,10 +914,19 @@ def filter_duplicate_lessons(
             skipped += 1
             continue
         seen.add(normalized)
-        if db is not None and db.check_duplicate(lesson.distilled_text) is not None:
-            skipped += 1
-            continue
-        unique.append(lesson)
+        candidates.append(lesson)
+
+    if db is None or not candidates:
+        return candidates, skipped
+
+    # Each semantic check is an embedding call plus a store scan; run them
+    # concurrently and keep the original lesson order.
+    with ThreadPoolExecutor(max_workers=_max_workers(len(candidates))) as executor:
+        matches = list(
+            executor.map(lambda item: db.check_duplicate(item.distilled_text), candidates)
+        )
+    unique = [lesson for lesson, match in zip(candidates, matches) if match is None]
+    skipped += len(candidates) - len(unique)
     return unique, skipped
 
 

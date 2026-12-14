@@ -33,6 +33,9 @@ def mock_get_client():
     with patch("helper_functions.memory_palace_local.get_client") as mock_gc:
         mock_client = Mock()
         mock_client.get_embedding.return_value = [0.1] * 1536
+        mock_client.get_embeddings.side_effect = (
+            lambda texts, input_type="passage": [[0.1] * 1536 for _ in texts]
+        )
         mock_client.stream_chat_completion.return_value = iter(["chunk1", "chunk2"])
         mock_gc.return_value = mock_client
         yield mock_gc

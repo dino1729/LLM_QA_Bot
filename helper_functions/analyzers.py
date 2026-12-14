@@ -138,7 +138,8 @@ def build_index():
     SimpleVectorStore.from_documents(
         chunked_docs,
         persist_dir=VECTOR_FOLDER,
-        embed_fn=client.get_embedding
+        embed_fn=client.get_embedding,
+        embed_batch_fn=client.get_embeddings,
     )
 
     # Save raw text for full-context operations (summaries, examples)

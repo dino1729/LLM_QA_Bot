@@ -234,6 +234,58 @@ def test_curate_proposed_lessons_covers_late_source_sections(
     assert lessons[-1].source_locator == "48:00-48:00"
 
 
+@patch("helper_functions.link_ingestion.get_client")
+@patch("helper_functions.link_ingestion.extract_takeaways")
+@patch("helper_functions.link_ingestion._token_chunks")
+def test_curate_extracts_sections_concurrently_in_order(
+    mock_chunks,
+    mock_extract,
+    mock_get_client,
+):
+    import threading
+
+    sections = [f"section {i}" for i in range(4)]
+    mock_chunks.return_value = sections
+    barrier = threading.Barrier(len(sections), timeout=5)
+
+    def extract(chunk_content, per_chunk, tier):
+        # Every call must be in flight at once, or the barrier times out.
+        barrier.wait()
+        return [f"Candidate from {chunk_content.text} with enough detail to be useful."]
+
+    mock_extract.side_effect = extract
+    client = Mock(model="smart-model", last_model_used="smart-model")
+    client.chat_completion.return_value = json.dumps({"lessons": []})
+    mock_get_client.return_value = client
+
+    with patch("helper_functions.link_ingestion.distill_lesson") as mock_distill, \
+            patch("helper_functions.link_ingestion._config_value",
+                  side_effect=lambda name, default: 4 if name == "max_parallel_requests" else default):
+        mock_distill.return_value = LessonDistillationResult(
+            distilled_text="short", suggested_category="strategy", suggested_tags=[]
+        )
+        curate_proposed_lessons(sample_content(), target_count=2)
+
+    prompt = client.chat_completion.call_args.kwargs["messages"][0]["content"]
+    positions = [prompt.index(f"section {i}") for i in range(4)]
+    assert positions == sorted(positions)
+
+
+def test_filter_duplicate_lessons_preserves_order_with_parallel_checks():
+    lessons = [
+        ProposedLesson(distilled_text=f"Lesson number {i} carries a distinct and durable idea.", category="strategy")
+        for i in range(5)
+    ]
+    duplicates = {lessons[1].distilled_text, lessons[3].distilled_text}
+    db = Mock()
+    db.check_duplicate.side_effect = lambda text: Mock() if text in duplicates else None
+
+    unique, skipped = filter_duplicate_lessons(lessons, db)
+
+    assert unique == [lessons[0], lessons[2], lessons[4]]
+    assert skipped == 2
+
+
 def test_curate_rejects_sources_over_word_limit():
     content = sample_content()
     content.word_count = 50001

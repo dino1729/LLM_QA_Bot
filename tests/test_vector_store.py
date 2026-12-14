@@ -199,6 +199,63 @@ class TestSimpleVectorStore:
         for i in range(len(results) - 1):
             assert results[i].score >= results[i + 1].score
 
+    def test_search_scores_match_cosine_and_respect_top_k(self, tmp_path):
+        vectors = {
+            "a": [1.0, 0.0, 0.0],
+            "b": [0.6, 0.8, 0.0],
+            "c": [0.0, 0.0, 1.0],
+            "zero": [0.0, 0.0, 0.0],
+            "q": [1.0, 0.2, 0.0],
+        }
+
+        def embed(text, input_type="passage"):
+            return vectors[text]
+
+        store = SimpleVectorStore(persist_dir=str(tmp_path / "store"), embed_fn=embed)
+        for key in ("c", "zero", "b", "a"):
+            store.insert(Document(text=key, doc_id=key))
+
+        results = store.search("q", top_k=2)
+
+        assert [r.doc_id for r in results] == ["a", "b"]
+        assert results[0].score == pytest.approx(cosine_similarity(vectors["q"], vectors["a"]))
+        assert results[1].score == pytest.approx(cosine_similarity(vectors["q"], vectors["b"]))
+        assert store.search("q", top_k=0) == []
+
+    def test_search_ties_keep_insertion_order(self, tmp_path):
+        store = SimpleVectorStore(
+            persist_dir=str(tmp_path / "store"),
+            embed_fn=lambda text, input_type="passage": [1.0, 1.0],
+        )
+        for doc_id in ("first", "second", "third"):
+            store.insert(Document(text=doc_id, doc_id=doc_id))
+        assert [r.doc_id for r in store.search("q", top_k=3)] == ["first", "second", "third"]
+
+    def test_insert_many_uses_batch_embedding_when_available(self, tmp_path):
+        single = Mock(return_value=[0.0, 1.0])
+        batch = Mock(side_effect=lambda texts, input_type="passage": [[float(len(t)), 1.0] for t in texts])
+        store = SimpleVectorStore(
+            persist_dir=str(tmp_path / "store"), embed_fn=single, embed_batch_fn=batch
+        )
+
+        store.insert_many([Document(text="a", doc_id="d1"), Document(text="bbb", doc_id="d2")])
+
+        batch.assert_called_once_with(["a", "bbb"], input_type="passage")
+        single.assert_not_called()
+        assert store.docs["d1"]["embedding"] == [1.0, 1.0]
+        assert store.docs["d2"]["embedding"] == [3.0, 1.0]
+
+    def test_insert_many_rejects_short_batch_response(self, tmp_path):
+        store_dir = str(tmp_path / "store")
+        store = SimpleVectorStore(
+            persist_dir=store_dir,
+            embed_fn=Mock(),
+            embed_batch_fn=lambda texts, input_type="passage": [[1.0]],
+        )
+        with pytest.raises(ValueError, match="1 vectors for 2 documents"):
+            store.insert_many([Document(text="a", doc_id="d1"), Document(text="b", doc_id="d2")])
+        assert len(SimpleVectorStore(persist_dir=store_dir)) == 0
+
     def test_search_empty_store(self, tmp_path, embed_fn):
         store = SimpleVectorStore(persist_dir=str(tmp_path / "store"), embed_fn=embed_fn)
         results = store.search("query", top_k=5)

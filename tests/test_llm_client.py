@@ -470,6 +470,36 @@ class TestUnifiedLLMClient:
 
     @patch('helper_functions.llm_client.config')
     @patch('helper_functions.llm_client.OpenAI')
+    def test_get_embeddings_batches_and_preserves_order(self, mock_openai, mock_config):
+        """Batch embeddings split by batch_size and reorder by response index."""
+        from helper_functions.llm_client import UnifiedLLMClient
+
+        mock_config.litellm_base_url = "http://litellm:4000"
+        mock_config.litellm_api_key = "test-key"
+        mock_config.litellm_embedding = "nv-embedqa-test"
+        mock_config.litellm_smart_llm = "test-smart-model"
+
+        def create(model, input, extra_body):
+            # Return items out of order to prove we sort by index.
+            items = [Mock(index=i, embedding=[float(len(text))]) for i, text in enumerate(input)]
+            return Mock(data=list(reversed(items)))
+
+        mock_client = Mock()
+        mock_client.embeddings.create.side_effect = create
+        mock_openai.return_value = mock_client
+
+        client = UnifiedLLMClient(provider="litellm", model_tier="smart")
+        result = client.get_embeddings(["a", "bb", "ccc"], input_type="query", batch_size=2)
+
+        assert result == [[1.0], [2.0], [3.0]]
+        assert mock_client.embeddings.create.call_count == 2
+        first_call = mock_client.embeddings.create.call_args_list[0].kwargs
+        assert first_call["input"] == ["a", "bb"]
+        assert first_call["extra_body"] == {"input_type": "query"}
+        assert client.get_embeddings([]) == []
+
+    @patch('helper_functions.llm_client.config')
+    @patch('helper_functions.llm_client.OpenAI')
     def test_get_embedding_asymmetric(self, mock_openai, mock_config):
         """Test get embedding with asymmetric model"""
         from helper_functions.llm_client import UnifiedLLMClient

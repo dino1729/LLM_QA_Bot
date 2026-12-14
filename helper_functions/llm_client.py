@@ -309,16 +309,60 @@ class UnifiedLLMClient:
         Returns:
             Embedding vector
         """
-        model_name = self._strip_prefix(self.embedding_model)
-        is_asymmetric = "nv-embedqa" in model_name or "nv-embed" in model_name
-
-        extra_body = {"input_type": input_type} if is_asymmetric else {}
+        model_name, extra_body = self._embedding_request_args(input_type)
         response = self.client.embeddings.create(
             model=model_name,
             input=text,
             extra_body=extra_body
         )
         return response.data[0].embedding
+
+    def get_embeddings(self, texts, input_type="passage", batch_size=None):
+        """
+        Generate embeddings for several texts with batched API requests.
+
+        Args:
+            texts: Sequence of texts to embed
+            input_type: Type of input - "query" or "passage" (for asymmetric models)
+            batch_size: Texts per request (defaults to config ``embed_batch_size``)
+
+        Returns:
+            List of embedding vectors in the same order as ``texts``
+        """
+        texts = list(texts)
+        if not texts:
+            return []
+        if batch_size is None:
+            batch_size = getattr(config, "embed_batch_size", 10)
+        if not isinstance(batch_size, int) or batch_size < 1:
+            batch_size = 10
+
+        model_name, extra_body = self._embedding_request_args(input_type)
+        embeddings = []
+        for start in range(0, len(texts), batch_size):
+            batch = texts[start:start + batch_size]
+            response = self.client.embeddings.create(
+                model=model_name,
+                input=batch,
+                extra_body=extra_body
+            )
+            items = sorted(
+                enumerate(response.data),
+                key=lambda pair: getattr(pair[1], "index", pair[0]),
+            )
+            if len(items) != len(batch):
+                raise ValueError(
+                    f"Embedding API returned {len(items)} vectors for {len(batch)} inputs"
+                )
+            embeddings.extend(item.embedding for _, item in items)
+        return embeddings
+
+    def _embedding_request_args(self, input_type):
+        """Return the model name and provider-specific body for embedding calls."""
+        model_name = self._strip_prefix(self.embedding_model)
+        is_asymmetric = "nv-embedqa" in model_name or "nv-embed" in model_name
+        extra_body = {"input_type": input_type} if is_asymmetric else {}
+        return model_name, extra_body
 
 
 def get_client(provider="litellm", model_tier="smart", model_name=None):

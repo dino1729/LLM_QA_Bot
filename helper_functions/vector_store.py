@@ -162,15 +162,23 @@ class SimpleVectorStore:
     Drop-in replacement for LlamaIndex VectorStoreIndex.
     """
 
-    def __init__(self, persist_dir: str, embed_fn: Callable = None):
+    def __init__(
+        self,
+        persist_dir: str,
+        embed_fn: Callable = None,
+        embed_batch_fn: Optional[Callable] = None,
+    ):
         """
         Args:
             persist_dir: Directory for JSON persistence
             embed_fn: Function (text, input_type="passage") -> List[float]
+            embed_batch_fn: Optional function (texts, input_type="passage")
+                -> List[List[float]] used for multi-document inserts
         """
         self.persist_dir = Path(persist_dir)
         self.persist_dir.mkdir(parents=True, exist_ok=True)
         self.embed_fn = embed_fn
+        self.embed_batch_fn = embed_batch_fn
         self._documents: Dict[str, Dict] = {}
         self._last_loaded_mtime_ns: Optional[int] = None
         self._file_lock = FileLock(str(self.persist_dir / "vector_store.lock"))
@@ -281,17 +289,27 @@ class SimpleVectorStore:
 
     def _prepare_documents(self, docs: List[Document]) -> Dict[str, Dict]:
         """Embed documents without mutating in-memory or persisted state."""
-        prepared: Dict[str, Dict] = {}
-        for doc in docs:
-            embedding = None
-            if self.embed_fn:
-                embedding = self.embed_fn(doc.text, input_type="passage")
-            prepared[doc.doc_id] = {
+        if self.embed_batch_fn and docs:
+            embeddings = list(
+                self.embed_batch_fn([doc.text for doc in docs], input_type="passage")
+            )
+            if len(embeddings) != len(docs):
+                raise ValueError(
+                    f"Batch embedding returned {len(embeddings)} vectors for {len(docs)} documents"
+                )
+        elif self.embed_fn:
+            embeddings = [self.embed_fn(doc.text, input_type="passage") for doc in docs]
+        else:
+            embeddings = [None] * len(docs)
+
+        return {
+            doc.doc_id: {
                 "text": doc.text,
                 "metadata": doc.metadata,
                 "embedding": embedding,
             }
-        return prepared
+            for doc, embedding in zip(docs, embeddings)
+        }
 
     def replace_many(self, docs: List[Document], remove_doc_ids: List[str]) -> None:
         """Atomically remove old documents and insert a fully embedded batch."""
@@ -311,24 +329,36 @@ class SimpleVectorStore:
         if not self._documents or not self.embed_fn:
             return []
 
-        query_embedding = self.embed_fn(query, input_type="query")
+        query_vec = np.asarray(self.embed_fn(query, input_type="query"), dtype=np.float64)
+        query_norm = np.linalg.norm(query_vec)
+        documents = self._documents  # snapshot; reloads swap in a new dict
 
-        scored = []
-        for doc_id, data in self._documents.items():
-            if data.get("embedding"):
-                score = cosine_similarity(query_embedding, data["embedding"])
-                scored.append((doc_id, data, score))
+        entries = [
+            (doc_id, data)
+            for doc_id, data in documents.items()
+            if data.get("embedding")
+        ]
+        if not entries or top_k <= 0:
+            return []
 
-        scored.sort(key=lambda x: x[2], reverse=True)
+        # Score every document with one matrix-vector product instead of a
+        # Python-level loop that builds new arrays per document.
+        matrix = np.asarray([data["embedding"] for _, data in entries], dtype=np.float64)
+        norms = np.linalg.norm(matrix, axis=1) * query_norm
+        with np.errstate(divide="ignore", invalid="ignore"):
+            scores = np.where(norms > 0, (matrix @ query_vec) / norms, 0.0)
+
+        # Stable sort keeps insertion order for ties, matching the old behavior.
+        top = np.argsort(-scores, kind="stable")[:top_k]
 
         return [
             RetrievalResult(
-                text=data["text"],
-                metadata=data["metadata"],
-                score=score,
-                doc_id=doc_id
+                text=entries[i][1]["text"],
+                metadata=entries[i][1]["metadata"],
+                score=float(scores[i]),
+                doc_id=entries[i][0],
             )
-            for doc_id, data, score in scored[:top_k]
+            for i in top
         ]
 
     def get_document(self, doc_id: str) -> Optional[Document]:
@@ -394,9 +424,10 @@ class SimpleVectorStore:
 
     @classmethod
     def from_documents(cls, documents: List[Document], persist_dir: str,
-                       embed_fn: Callable = None) -> 'SimpleVectorStore':
+                       embed_fn: Callable = None,
+                       embed_batch_fn: Optional[Callable] = None) -> 'SimpleVectorStore':
         """Create a new store from a list of documents."""
-        store = cls(persist_dir=persist_dir, embed_fn=embed_fn)
+        store = cls(persist_dir=persist_dir, embed_fn=embed_fn, embed_batch_fn=embed_batch_fn)
         if documents:
             store.insert_many(documents)
         return store

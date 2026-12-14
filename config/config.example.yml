@@ -207,6 +207,7 @@ link_ingestion:
   map_tier: "fast"
   reduce_tier: "smart"
   preview_ttl_minutes: 30
+  max_parallel_requests: 6           # Concurrent LLM/embedding calls per link analysis
 
 # Research agent configuration
 research_agent_tool_calling_hint: "Ensure you are using a model that supports tool calling in config.yml"

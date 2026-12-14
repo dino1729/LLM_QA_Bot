@@ -264,6 +264,9 @@ link_ingestion_reduce_tier = link_ingestion_config.get("reduce_tier", "smart")
 link_ingestion_preview_ttl_minutes = link_ingestion_config.get(
     "preview_ttl_minutes", 30
 )
+link_ingestion_max_parallel_requests = link_ingestion_config.get(
+    "max_parallel_requests", 6
+)
 
 # Knowledge Archive Configuration (indexed articles - part of Memory Palace superset)
 knowledge_archive_config = config_yaml.get("knowledge_archive", {})

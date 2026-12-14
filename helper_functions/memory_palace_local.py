@@ -128,7 +128,11 @@ def save_source_copy(
     embedding_model = _get_embedding_model(provider)
     persist_dir = get_memory_palace_index_dir(provider, embedding_model)
     client = _get_client_for_model(model_name)
-    store = SimpleVectorStore(persist_dir=persist_dir, embed_fn=client.get_embedding)
+    store = SimpleVectorStore(
+        persist_dir=persist_dir,
+        embed_fn=client.get_embedding,
+        embed_batch_fn=client.get_embeddings,
+    )
 
     content_hash = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
     existing_ids = []
