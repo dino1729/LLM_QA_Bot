@@ -9,8 +9,8 @@ Tests cover:
 """
 
 import asyncio
-from datetime import timedelta
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from datetime import datetime, timedelta, timezone
+from unittest.mock import ANY, AsyncMock, MagicMock, Mock, patch
 
 import pytest
 
@@ -755,12 +755,41 @@ class TestScheduledReminders:
         bot = MemoryPalaceBot()
         app = MagicMock()
         app.job_queue = None
-        app.create_task = MagicMock(side_effect=lambda coro, **kwargs: coro.close())
+        task = MagicMock()
+        task.done.return_value = False
 
-        bot._schedule_memory_reminder(app)
+        def close_and_return_task(coro, **_kwargs):
+            coro.close()
+            return task
 
-        app.create_task.assert_called_once()
+        with patch(
+            "helper_functions.memory_palace_bot.asyncio.create_task",
+            side_effect=close_and_return_task,
+        ) as mock_create_task:
+            bot._schedule_memory_reminder(app)
+
+        mock_create_task.assert_called_once()
+        assert bot._reminder_task is task
         assert bot._reminder_task_started is True
+
+    @pytest.mark.asyncio
+    @patch("helper_functions.memory_palace_bot.MemoryPalaceDB")
+    async def test_shutdown_cancels_fallback_reminder_task(
+        self,
+        mock_db_class,
+        mock_config,
+    ):
+        mock_db_class.return_value = MagicMock()
+        bot = MemoryPalaceBot()
+        task = asyncio.create_task(asyncio.sleep(3600))
+        bot._reminder_task = task
+        bot._reminder_task_started = True
+
+        await bot._shutdown_background_tasks(MagicMock())
+
+        assert task.cancelled()
+        assert bot._reminder_task is None
+        assert bot._reminder_task_started is False
 
     @pytest.mark.asyncio
     @patch("helper_functions.memory_palace_bot.MemoryPalaceDB")
@@ -889,6 +918,14 @@ class TestScheduledReminders:
 class TestLinkPreviewFlow:
     """Tests for pasted-link preview and save flow."""
 
+    def test_link_preview_pagination_stays_below_telegram_limit(self):
+        text = ("A" * 4300) + "\n\n" + ("lesson paragraph " * 300)
+
+        pages = MemoryPalaceBot._paginate_telegram_text(text, limit=3900)
+
+        assert len(pages) >= 3
+        assert all(0 < len(page) <= 3900 for page in pages)
+
     @pytest.mark.asyncio
     @patch("helper_functions.memory_palace_bot.detect_intent")
     @patch("helper_functions.memory_palace_bot.prepare_link_preview", create=True)
@@ -926,6 +963,10 @@ class TestLinkPreviewFlow:
             "First insight with enough detail to matter in practice.",
             "Second insight with enough detail to matter in practice.",
         ]
+        preview.proposed_lessons = []
+        preview.duplicate_count = 0
+        preview.target_count = 2
+        preview.chunk_count = 1
         preview.already_archived = False
         mock_prepare_link_preview.return_value = preview
 
@@ -944,8 +985,8 @@ class TestLinkPreviewFlow:
         mock_detect_intent.assert_not_called()
         mock_prepare_link_preview.assert_called_once_with(
             "https://youtu.be/abc123",
-            num_takeaways=5,
-            tier="fast",
+            db=bot.db,
+            progress=ANY,
         )
         assert "pending_link_preview" in context.user_data
         assert context.user_data["pending_link_preview"]["source_url"] == "https://youtu.be/abc123"
@@ -1031,7 +1072,7 @@ class TestLinkPreviewFlow:
         result = await bot.receive_lesson_text(update, context)
 
         assert result == State.AWAITING_LESSON
-        last_message = update.message.reply_text.call_args_list[-1][0][0]
+        last_message = update.message.reply_text.return_value.edit_text.await_args_list[-1][0][0]
         assert "No transcript available" in last_message
         assert "pending_link_preview" not in context.user_data
 
@@ -1071,7 +1112,7 @@ class TestLinkPreviewFlow:
         result = await bot.receive_lesson_text(update, context)
 
         assert result == State.AWAITING_LESSON
-        last_message = update.message.reply_text.call_args_list[-1][0][0]
+        last_message = update.message.reply_text.return_value.edit_text.await_args_list[-1][0][0]
         assert "No takeaways extracted." in last_message
         assert "pending_link_preview" not in context.user_data
 
@@ -1140,6 +1181,7 @@ class TestLinkPreviewFlow:
             preview,
             save_archive=False,
             edith_delay_seconds=0.0,
+            db=bot.db,
         )
         assert "pending_link_preview" not in context.user_data
         query.answer.assert_called_once_with(text="Saving to Memory Palace...")
@@ -1149,6 +1191,50 @@ class TestLinkPreviewFlow:
         assert "Saved insights from Test Video" in final_text
         assert "Lessons saved: 2" in final_text
         assert "Local Memory: Saved to Memory Palace" in final_text
+
+    @pytest.mark.asyncio
+    @patch("helper_functions.memory_palace_bot.save_link_preview", create=True)
+    @patch("helper_functions.memory_palace_bot.AnswerEngine")
+    @patch("helper_functions.memory_palace_bot.KnowledgeArchiveDB")
+    @patch("helper_functions.memory_palace_bot.WebKnowledgeDB")
+    @patch("helper_functions.memory_palace_bot.MemoryPalaceDB")
+    async def test_expired_link_preview_is_cleared_without_saving(
+        self,
+        mock_db_class,
+        mock_web_kb,
+        mock_archive_db,
+        mock_answer_engine,
+        mock_save_link_preview,
+        mock_config,
+    ):
+        mock_db_class.return_value = MagicMock()
+        mock_web_kb.return_value = MagicMock()
+        mock_archive_db.return_value = MagicMock()
+        mock_answer_engine.return_value = MagicMock()
+        mock_config.link_ingestion_preview_ttl_minutes = 30
+
+        preview = MagicMock()
+        preview.created_at = datetime.now(timezone.utc) - timedelta(minutes=31)
+        query = MagicMock()
+        query.data = "link_save"
+        query.answer = AsyncMock()
+        query.edit_message_text = AsyncMock()
+        update = MagicMock(callback_query=query)
+        context = MagicMock()
+        context.user_data = {
+            "pending_link_preview": {
+                "preview": preview,
+                "title": "Expired Article",
+            }
+        }
+
+        bot = MemoryPalaceBot()
+        result = await bot.handle_link_preview_response(update, context)
+
+        assert result == State.AWAITING_LESSON
+        assert "pending_link_preview" not in context.user_data
+        query.answer.assert_awaited_once_with(text="Preview expired.")
+        mock_save_link_preview.assert_not_called()
 
     @pytest.mark.asyncio
     @patch("helper_functions.memory_palace_bot.save_link_preview", create=True)
@@ -1211,6 +1297,7 @@ class TestLinkPreviewFlow:
             preview,
             save_archive=True,
             edith_delay_seconds=0.0,
+            db=bot.db,
         )
         assert "pending_link_preview" not in context.user_data
 

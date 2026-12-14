@@ -168,10 +168,10 @@ class TestExtractYoutube:
             result = extract_youtube("https://youtu.be/abc123")
 
         assert result.title == "Test Video Title"
-        assert result.text == "Hello world this is a test"
+        assert result.text == "[00:00] Hello world\n[00:00] this is a test"
         assert result.source_type == "video"
         assert result.source_ref == "https://youtu.be/abc123"
-        assert result.word_count == 6
+        assert result.word_count == 8
 
     def test_transcript_api_failure(self):
         mock_api = Mock()
@@ -182,7 +182,7 @@ class TestExtractYoutube:
 
         with patch("helper_functions.link_ingestion._get_video_title", return_value="Test Video"), \
              patch.dict("sys.modules", {"youtube_transcript_api": mock_yt_module}):
-            with pytest.raises(Exception, match="No transcript available"):
+            with pytest.raises(Exception, match="does not expose usable English captions"):
                 extract_youtube("https://youtu.be/abc123")
 
 
@@ -415,10 +415,10 @@ class TestExtractTakeaways:
         assert "continues on the next line" in result[0]
 
     @patch("helper_functions.link_ingestion.get_client")
-    def test_truncates_long_content(self, mock_get_client):
-        """Content longer than 15000 chars is truncated."""
+    def test_preserves_full_chunk_content(self, mock_get_client):
+        """Chunk extraction does not silently truncate the supplied section."""
         long_content = ExtractedContent(
-            text="word " * 20000,
+            text=("word " * 4000) + "FINAL_SENTINEL",
             title="Long Doc",
             source_type="file",
             source_ref="/tmp/long.txt",
@@ -430,10 +430,10 @@ class TestExtractTakeaways:
 
         extract_takeaways(long_content, 1, "fast")
 
-        # Verify the prompt content was truncated
+        # The caller now controls bounded chunking; this helper preserves the chunk.
         call_args = mock_client.chat_completion.call_args
         prompt_content = call_args[1]["messages"][0]["content"] if "messages" in call_args[1] else call_args[0][0][0]["content"]
-        assert len(prompt_content) < 20000 * 5  # Rough check it was truncated
+        assert "FINAL_SENTINEL" in prompt_content
 
     @patch("helper_functions.link_ingestion.get_client")
     def test_respects_num_limit(self, mock_get_client, sample_content):
@@ -562,21 +562,20 @@ class TestUploadToEdith:
 class TestUploadToLocalMemory:
     """Tests for upload_to_local_memory()."""
 
-    @patch("helper_functions.link_ingestion.save_memory")
-    def test_combines_takeaways(self, mock_save, sample_content, sample_takeaways):
-        mock_save.return_value = "Saved to Memory Palace"
+    @patch("helper_functions.link_ingestion.save_source_copy")
+    def test_saves_complete_source(self, mock_save, sample_content, sample_takeaways):
+        mock_save.return_value = "Saved complete source (1 chunks)"
 
         result = upload_to_local_memory(sample_content, sample_takeaways)
 
-        assert result == "Saved to Memory Palace"
+        assert result == "Saved complete source (1 chunks)"
         mock_save.assert_called_once()
 
         call_kwargs = mock_save.call_args[1]
         assert call_kwargs["title"] == "Test Content Title"
         assert call_kwargs["source_type"] == "article"
-        assert "1." in call_kwargs["content"]
-        assert "2." in call_kwargs["content"]
-        assert "3." in call_kwargs["content"]
+        assert call_kwargs["content"] == sample_content.text
+        assert call_kwargs["source_ref"] == sample_content.source_ref
 
 
 # --- Upload to Knowledge Archive ---

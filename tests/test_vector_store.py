@@ -135,6 +135,37 @@ class TestSimpleVectorStore:
         store.insert_many(docs)
         assert len(store) == 2
 
+    def test_instances_merge_writes_and_hot_reload(self, tmp_path, embed_fn):
+        store_dir = str(tmp_path / "store")
+        first = SimpleVectorStore(persist_dir=store_dir, embed_fn=embed_fn)
+        second = SimpleVectorStore(persist_dir=store_dir, embed_fn=embed_fn)
+
+        first.insert(Document(text="first", doc_id="d1"))
+        second.insert(Document(text="second", doc_id="d2"))
+
+        assert set(first.docs) == {"d1", "d2"}
+        assert set(second.docs) == {"d1", "d2"}
+
+    def test_insert_many_embedding_failure_is_atomic(self, tmp_path):
+        calls = 0
+
+        def failing_embed(text, input_type="passage"):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("embedding failed")
+            return [1.0, 0.0]
+
+        store_dir = str(tmp_path / "store")
+        store = SimpleVectorStore(persist_dir=store_dir, embed_fn=failing_embed)
+        with pytest.raises(RuntimeError, match="embedding failed"):
+            store.insert_many(
+                [Document(text="first", doc_id="d1"), Document(text="second", doc_id="d2")]
+            )
+
+        reloaded = SimpleVectorStore(persist_dir=store_dir)
+        assert len(reloaded) == 0
+
     def test_search(self, tmp_path, embed_fn):
         store = SimpleVectorStore(persist_dir=str(tmp_path / "store"), embed_fn=embed_fn)
         store.insert(Document(text="machine learning", doc_id="d1"))

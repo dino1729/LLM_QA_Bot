@@ -361,6 +361,33 @@ class TestMemoryPalaceDB:
         assert len(all_lessons) == 1
         assert all_lessons[0].distilled_text == lesson.distilled_text
 
+    def test_add_lessons_persists_provenance_as_one_batch(self, mock_config):
+        db = MemoryPalaceDB()
+        lessons = [
+            Lesson(
+                distilled_text=f"A durable systems lesson number {index} preserves context across future retrieval and review.",
+                metadata=LessonMetadata(
+                    category=LessonCategory.ENGINEERING,
+                    source="link",
+                    source_title="Test Source",
+                    source_ref="https://example.com/source",
+                    source_type="article",
+                    source_locator=f"chunk {index}/2",
+                    original_input="raw source",
+                    distilled_by_model="smart-model",
+                ),
+            )
+            for index in (1, 2)
+        ]
+
+        ids = db.add_lessons(lessons)
+        reloaded = MemoryPalaceDB().get_all_lessons()
+
+        assert ids == [lesson.id for lesson in lessons]
+        assert len(reloaded) == 2
+        assert reloaded[1].metadata.source_ref == "https://example.com/source"
+        assert reloaded[1].metadata.source_locator == "chunk 2/2"
+
     @pytest.mark.parametrize("bad_text", ["...", "   ", "No lesson content provided.", "Simplicity."])
     def test_add_lesson_rejects_placeholder_at_chokepoint(self, mock_config, bad_text):
         """add_lesson is the persistence chokepoint; it must refuse placeholder text.

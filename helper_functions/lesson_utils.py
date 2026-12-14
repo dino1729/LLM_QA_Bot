@@ -426,6 +426,48 @@ topics = [
     "How do AI accelerator design choices impact total cost of ownership in data centers?",
     "How did the development of nuclear weapons transform the relationship between science and government?",
 
+    # --- Career Gaps: AI Accelerator Power & Systems (added 2026-10-18 from hotchips2026 prep) ---
+    "Why are AI data centers moving from 12V to 48V and now 800V HVDC rack power distribution, and what are the conversion-stage tradeoffs?",
+    "How does an Open Rack v3 power shelf and busbar deliver power to AI accelerator trays, and where are the losses?",
+    "How do multiphase VRMs and trans-inductor voltage regulators (TLVR) handle the fast load transients of AI accelerators?",
+    "What is PDN target impedance, and how do you derive it from an accelerator's load-step profile?",
+    "How does vertical power delivery under the package cut I2R losses for kilowatt-class accelerator modules?",
+    "What causes synchronized power swings in AI training clusters, and how do data centers protect the grid from them?",
+    "How do rack battery backup units and energy storage smooth power transients in GPU clusters?",
+    "What are the tradeoffs between intermediate bus converters, fixed-ratio DCX modules, and direct 48V-to-point-of-load conversion?",
+    "How do you bring up and measure power delivery on a new accelerator board (sense points, load-line, droop)?",
+    "What safety and compliance standards govern high-voltage DC power in data centers, and why do they matter to designers?",
+    "How does CoWoS packaging put HBM next to an AI accelerator, and what limits interposer size?",
+    "Why is HBM bandwidth the bottleneck for LLM inference, and how do HBM3E and HBM4 change the picture?",
+    "How do chiplets and UCIe change the power-delivery and thermal design of AI accelerators?",
+    "What power-integrity challenges do HBM stacks create, and how are they mitigated?",
+    "How does backside power delivery (Intel PowerVia, TSMC A16 Super Power Rail) change on-die power distribution?",
+    "What are the tradeoffs between silicon interposers, organic substrates, and hybrid bonding for AI chips?",
+    "How does a systolic array like the TPU MXU work, and where does its power go?",
+    "How do you walk an AI accelerator's power from a workload to a watt, starting from FLOPs and bytes moved?",
+    "Why does moving data cost more energy than computing on it, and how do accelerator architects exploit that?",
+    "How do low-precision formats like FP8 and MXFP4 cut energy per operation, and what are the accuracy tradeoffs?",
+    "How does the roofline model show whether an AI workload is compute-bound or memory-bound?",
+    "How do DVFS and power capping work across thousands of accelerators in a training cluster?",
+    "How do RTL power tools like PrimeTime PX and Joules estimate dynamic power from switching activity (SAIF)?",
+    "Which clock-gating and power-gating strategies save the most power in ML accelerator datapaths?",
+    "How do GPU and TPU architectures differ, and what does that mean for performance per watt?",
+    "What is goodput, and how does power efficiency translate into total cost of ownership for AI clusters?",
+    "How do scale-up networks like NVLink differ from scale-out Ethernet and InfiniBand in AI clusters?",
+    "Why does co-packaged optics matter for power in AI networking?",
+    "How do 224G PAM4 SerDes links work, and why is their power a growing share of accelerator budgets?",
+    "How do optical circuit switches in TPU pods reconfigure network topology, and why does that help?",
+    "How does direct liquid cooling work for 1000W+ accelerators, and how does it change power delivery design?",
+    "What is silent data corruption in AI fleets, and how do hyperscalers detect and contain it?",
+    "How has reinforcement learning been applied to chip floorplanning, and what were the controversies?",
+    "How could LLM agents and RL accelerate analog circuit sizing and verification?",
+    "How do you earn sponsorship, not just mentorship, from senior leaders?",
+    "How do you present a technical recommendation to executives in under two minutes?",
+    "How do you exercise influence without authority across silicon, board, and system teams?",
+    "How should an experienced engineer prepare for a Staff-level interview loop?",
+    "How do you tell a career story that makes a move from circuit design to system architecture compelling?",
+    "How did Jensen Huang's early bets on CUDA and accelerated computing show long-horizon strategic thinking?",
+
     # --- Economics, Business & Finance ---
     "How did maritime exploration transform economies and cultures in the Age of Discovery?",
     "How did the Great Depression shape modern economic policy and financial regulation?",
@@ -517,7 +559,9 @@ _HARDWARE_SEMI_RE = re.compile(
     r"\b("
     r"semi[-\s]?conductor\w*|silicon|soc\b|asic\b|rtl\b|verilog|fpga|"
     r"microprocessor\w*|low[-\s]?power|dvfs|power gating|tape[-\s]?out|"
-    r"ai accelerator\w*|data center\w*"
+    r"ai accelerator\w*|data center\w*|accelerator\w*|hbm\w*|cowos|chiplet\w*|ucie|interposer\w*|"
+    r"vrm\w*|tlvr|pdn|busbar|hvdc|48v|power delivery|power[-\s]integrity|serdes|nvlink|"
+    r"systolic|tpu\w*|gpu\w*|floorplan\w*|circuit\w*|packaging|liquid cooling|roofline"
     r")\b",
     re.IGNORECASE,
 )

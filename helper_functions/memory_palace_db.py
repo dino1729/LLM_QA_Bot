@@ -92,6 +92,10 @@ class LessonMetadata(BaseModel):
     category: LessonCategory
     created_at: datetime = Field(default_factory=datetime.now)
     source: str = "telegram"  # telegram, migration, manual
+    source_title: str = ""
+    source_ref: str = ""
+    source_type: str = ""
+    source_locator: str = ""
     original_input: str  # User's raw input before distillation
     distilled_by_model: str  # Model used for distillation
     tags: List[str] = Field(default_factory=list)
@@ -654,6 +658,10 @@ class MemoryPalaceDB:
                     category=category,
                     created_at=created_at,
                     source=meta.get("source", "unknown"),
+                    source_title=meta.get("source_title", ""),
+                    source_ref=meta.get("source_ref", ""),
+                    source_type=meta.get("source_type", ""),
+                    source_locator=meta.get("source_locator", ""),
                     original_input=meta.get("original_input", ""),
                     distilled_by_model=meta.get("distilled_by_model", "unknown"),
                     tags=tags,
@@ -674,6 +682,10 @@ class MemoryPalaceDB:
                 "category": lesson.metadata.category if isinstance(lesson.metadata.category, str) else lesson.metadata.category.value,
                 "created_at": lesson.metadata.created_at.isoformat(),
                 "source": lesson.metadata.source,
+                "source_title": lesson.metadata.source_title,
+                "source_ref": lesson.metadata.source_ref,
+                "source_type": lesson.metadata.source_type,
+                "source_locator": lesson.metadata.source_locator,
                 "original_input": lesson.metadata.original_input,
                 "distilled_by_model": lesson.metadata.distilled_by_model,
                 "tags": ",".join(lesson.metadata.tags),
@@ -713,6 +725,22 @@ class MemoryPalaceDB:
         self._insert_lesson(lesson, persist=True)
         logger.info(f"Added lesson {lesson.id[:8]}... to Memory Palace (category: {lesson.metadata.category})")
         return lesson.id
+
+    def add_lessons(self, lessons: List[Lesson]) -> List[str]:
+        """Validate and atomically add a batch of lessons."""
+        if not lessons:
+            return []
+        for lesson in lessons:
+            meaningful, reason = is_meaningful_lesson_text(lesson.distilled_text)
+            if not meaningful:
+                raise ValueError(
+                    f"Refusing to store non-meaningful lesson text ({reason}): "
+                    f"{lesson.distilled_text!r}"
+                )
+        documents = [self._lesson_to_document(lesson) for lesson in lessons]
+        self._store.insert_many(documents)
+        logger.info("Added %s lessons to Memory Palace in one batch", len(lessons))
+        return [lesson.id for lesson in lessons]
 
     def persist(self):
         """Persist store state to disk."""
@@ -935,6 +963,10 @@ class MemoryPalaceDB:
                 category=LessonCategory(category_value),
                 created_at=lesson.metadata.created_at,
                 source=lesson.metadata.source,
+                source_title=lesson.metadata.source_title,
+                source_ref=lesson.metadata.source_ref,
+                source_type=lesson.metadata.source_type,
+                source_locator=lesson.metadata.source_locator,
                 original_input=lesson.metadata.original_input,
                 distilled_by_model=rewritten_by_model,
                 tags=merged_tags,
@@ -958,7 +990,7 @@ class MemoryPalaceDB:
         if self._store is None:
             return 0
         count = 0
-        for data in self._store._documents.values():
+        for data in self._store.docs.values():
             is_forgotten = data.get("metadata", {}).get("is_forgotten", False)
             if isinstance(is_forgotten, str):
                 is_forgotten = is_forgotten.lower() == "true"
@@ -991,12 +1023,16 @@ class MemoryPalaceDB:
             return False
 
         try:
-            for doc_id, data in self._store._documents.items():
+            for doc_id, data in self._store.docs.items():
                 meta = data.get("metadata", {})
                 if meta.get("id") == lesson_id:
-                    meta["is_forgotten"] = True
-                    meta["forgotten_at"] = datetime.now().isoformat()
-                    self._store.persist()
+                    self._store.update_metadata(
+                        doc_id,
+                        {
+                            "is_forgotten": True,
+                            "forgotten_at": datetime.now().isoformat(),
+                        },
+                    )
                     logger.info(f"Marked lesson {lesson_id[:8]}... as forgotten")
                     return True
             return False
@@ -1010,12 +1046,13 @@ class MemoryPalaceDB:
             return False
 
         try:
-            for doc_id, data in self._store._documents.items():
+            for doc_id, data in self._store.docs.items():
                 meta = data.get("metadata", {})
                 if meta.get("id") == lesson_id:
-                    meta["is_forgotten"] = False
-                    meta["forgotten_at"] = None
-                    self._store.persist()
+                    self._store.update_metadata(
+                        doc_id,
+                        {"is_forgotten": False, "forgotten_at": None},
+                    )
                     logger.info(f"Restored forgotten lesson {lesson_id[:8]}...")
                     return True
             return False

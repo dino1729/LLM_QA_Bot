@@ -234,13 +234,36 @@ telegram_bot_token = config_yaml.get("telegram_bot_token")
 memory_palace_config = config_yaml.get("memory_palace", {})
 memory_palace_telegram_user_id = memory_palace_config.get("telegram_user_id")
 memory_palace_provider = memory_palace_config.get("provider", "litellm")
-memory_palace_primary_model = memory_palace_config.get("primary_model", "gpt-5.4-mini")
+memory_palace_primary_model = memory_palace_config.get("primary_model", "gpt-5.6-terra")
 memory_palace_fallback_model = memory_palace_config.get("fallback_model", "claude-haiku-4-5")
 memory_palace_model_tier = memory_palace_config.get("model_tier", "fast")
 memory_palace_similarity_threshold = memory_palace_config.get("similarity_threshold", 0.75)
 memory_palace_recency_window_days = memory_palace_config.get("recency_window_days", 30)
 memory_palace_blend_with_generated = memory_palace_config.get("blend_with_generated", True)
 memory_palace_index_folder = memory_palace_config.get("index_folder", "./memory_palace/lessons_index")
+
+# Link ingestion configuration (Telegram and CLI)
+link_ingestion_config = config_yaml.get("link_ingestion", {})
+link_ingestion_max_words = link_ingestion_config.get("max_words", 50000)
+link_ingestion_max_download_bytes = link_ingestion_config.get(
+    "max_download_bytes", 25 * 1024 * 1024
+)
+link_ingestion_request_timeout_seconds = link_ingestion_config.get(
+    "request_timeout_seconds", 20
+)
+link_ingestion_analysis_timeout_seconds = link_ingestion_config.get(
+    "analysis_timeout_seconds", 900
+)
+link_ingestion_min_word_count = link_ingestion_config.get("min_word_count", 75)
+link_ingestion_chunk_tokens = link_ingestion_config.get("chunk_tokens", 6000)
+link_ingestion_chunk_overlap_tokens = link_ingestion_config.get(
+    "chunk_overlap_tokens", 300
+)
+link_ingestion_map_tier = link_ingestion_config.get("map_tier", "fast")
+link_ingestion_reduce_tier = link_ingestion_config.get("reduce_tier", "smart")
+link_ingestion_preview_ttl_minutes = link_ingestion_config.get(
+    "preview_ttl_minutes", 30
+)
 
 # Knowledge Archive Configuration (indexed articles - part of Memory Palace superset)
 knowledge_archive_config = config_yaml.get("knowledge_archive", {})

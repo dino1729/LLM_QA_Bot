@@ -30,7 +30,7 @@ import logging
 import random
 import re
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from enum import IntEnum, StrEnum, auto
 from functools import wraps
 from typing import Callable, Dict, List, Optional, TypeVar, ParamSpec
@@ -281,6 +281,8 @@ class MemoryPalaceBot:
         # Session context tracking (in-memory, lost on restart)
         self.session_contexts: Dict[int, List[dict]] = {}
         self._reminder_task_started = False
+        self._reminder_task: Optional[asyncio.Task] = None
+        self._lesson_write_lock = asyncio.Lock()
 
         # Telegram token
         self.token = config.telegram_bot_token
@@ -407,7 +409,7 @@ class MemoryPalaceBot:
         except ValueError:
             return None
 
-        if input_type in (InputType.YOUTUBE, InputType.URL):
+        if input_type in (InputType.YOUTUBE, InputType.URL, InputType.PDF):
             return cleaned
         return None
 
@@ -429,27 +431,79 @@ class MemoryPalaceBot:
 
     def _format_link_preview_message(self, preview: LinkPreview) -> str:
         """Format extracted link insights for Telegram preview."""
-        source_display = "YouTube" if preview.content.source_type == "video" else "Article"
+        source_display = {
+            "video": "YouTube",
+            "article": "Article",
+            "pdf": "PDF",
+        }.get(preview.content.source_type, preview.content.source_type.title())
         lines = [
             f"🔗 {preview.content.title}",
             "",
             f"Type: {source_display}",
-            f"Words: {preview.content.word_count}",
+            f"Words: {preview.content.word_count:,}",
+            f"Sections processed: {preview.chunk_count}",
+            f"Target lessons: {preview.target_count}",
         ]
 
         if preview.already_archived:
-            lines.extend(["Archive: already in Knowledge Archive", ""])
-        else:
-            lines.append("")
-
-        lines.append("Key takeaways:")
+            lines.append("Archive: already in Knowledge Archive")
+        if preview.duplicate_count:
+            lines.append(f"Existing duplicates skipped: {preview.duplicate_count}")
         lines.append("")
-        for i, takeaway in enumerate(preview.takeaways, 1):
-            lines.append(f"{i}. {takeaway}")
+
+        lines.append("Proposed lessons:")
+        lines.append("")
+        proposed = preview.proposed_lessons
+        if proposed:
+            for i, lesson in enumerate(proposed, 1):
+                lines.append(f"{i}. [{lesson.category}] {lesson.distilled_text}")
+                lines.append("")
+        else:
+            for i, takeaway in enumerate(preview.takeaways, 1):
+                lines.append(f"{i}. {takeaway}")
+                lines.append("")
+        if not proposed and not preview.takeaways:
+            lines.append("No new lessons remain after duplicate filtering.")
             lines.append("")
 
-        lines.append("Save these to your Memory Palace?")
+        lines.append("Save these lessons and the complete source to your Memory Palace?")
         return "\n".join(lines)
+
+    @staticmethod
+    def _paginate_telegram_text(text: str, limit: int = 3900) -> List[str]:
+        """Split long previews at paragraph boundaries."""
+        if len(text) <= limit:
+            return [text]
+
+        def split_paragraph(paragraph: str) -> List[str]:
+            pieces = []
+            remaining = paragraph
+            while len(remaining) > limit:
+                split_at = max(
+                    remaining.rfind("\n", 0, limit + 1),
+                    remaining.rfind(" ", 0, limit + 1),
+                )
+                if split_at <= 0:
+                    split_at = limit
+                pieces.append(remaining[:split_at].rstrip())
+                remaining = remaining[split_at:].lstrip()
+            if remaining:
+                pieces.append(remaining)
+            return pieces
+
+        pages = []
+        current = ""
+        for paragraph in text.split("\n\n"):
+            for piece in split_paragraph(paragraph):
+                addition = piece if not current else f"\n\n{piece}"
+                if current and len(current) + len(addition) > limit:
+                    pages.append(current)
+                    current = piece
+                else:
+                    current += addition
+        if current:
+            pages.append(current)
+        return pages
 
     async def _answer_callback_safely(self, query, text: Optional[str] = None) -> None:
         """Acknowledge a Telegram callback without blocking the main action."""
@@ -755,29 +809,67 @@ class MemoryPalaceBot:
         url: str,
     ) -> int:
         """Extract a pasted URL and ask whether to save the insights."""
-        await update.message.reply_text("Analyzing link... This may take a moment.")
+        progress_message = await update.message.reply_text(
+            "Analyzing link... Extracting the complete source."
+        )
+        loop = asyncio.get_running_loop()
+
+        def report_progress(status: str) -> None:
+            async def edit_progress() -> None:
+                try:
+                    await progress_message.edit_text(f"Analyzing link...\n\n{status}")
+                except Exception as exc:
+                    logger.debug("Could not update link progress message: %s", exc)
+
+            loop.call_soon_threadsafe(asyncio.create_task, edit_progress())
 
         try:
-            preview = await asyncio.to_thread(
-                prepare_link_preview,
-                url,
-                num_takeaways=5,
-                tier="fast",
+            analysis_timeout = getattr(
+                config, "link_ingestion_analysis_timeout_seconds", 900
             )
+            if not isinstance(analysis_timeout, (int, float)):
+                analysis_timeout = 900
+            preview = await asyncio.wait_for(
+                asyncio.to_thread(
+                    prepare_link_preview,
+                    url,
+                    db=self.db,
+                    progress=report_progress,
+                ),
+                timeout=analysis_timeout,
+            )
+        except asyncio.TimeoutError:
+            logger.error("Link analysis timed out for %s", url)
+            await progress_message.edit_text(
+                "Link analysis timed out before a complete preview was ready. Nothing was saved."
+            )
+            self._clear_link_preview(context)
+            return State.AWAITING_LESSON
         except Exception as e:
             logger.error("Link preview failed for %s: %s", url, e)
-            await update.message.reply_text(f"Failed to analyze link: {e}")
+            await progress_message.edit_text(f"Failed to analyze link: {e}")
             self._clear_link_preview(context)
             return State.AWAITING_LESSON
 
         self._store_link_preview(context, preview)
-        include_archive = (
-            preview.content.source_type == "article" and not preview.already_archived
-        )
-        await update.message.reply_text(
-            self._format_link_preview_message(preview),
-            reply_markup=self._get_link_preview_keyboard(include_archive=include_archive),
-        )
+        include_archive = not preview.already_archived
+        try:
+            await progress_message.edit_text(
+                f"Analysis complete: {preview.content.word_count:,} words across "
+                f"{preview.chunk_count} section(s)."
+            )
+        except Exception:
+            pass
+        pages = self._paginate_telegram_text(self._format_link_preview_message(preview))
+        for index, page in enumerate(pages):
+            await update.message.reply_text(
+                page,
+                reply_markup=(
+                    self._get_link_preview_keyboard(include_archive=include_archive)
+                    if index == len(pages) - 1
+                    else None
+                ),
+            )
         return State.CONFIRMING_LINK_PREVIEW
 
     async def _handle_get_random(
@@ -1111,6 +1203,22 @@ class MemoryPalaceBot:
             )
             return State.AWAITING_LESSON
 
+        created_at = getattr(preview, "created_at", None)
+        ttl_minutes = getattr(config, "link_ingestion_preview_ttl_minutes", 30)
+        if not isinstance(ttl_minutes, (int, float)):
+            ttl_minutes = 30
+        if isinstance(created_at, datetime):
+            if created_at.tzinfo is None:
+                created_at = created_at.replace(tzinfo=timezone.utc)
+            if datetime.now(timezone.utc) - created_at > timedelta(minutes=ttl_minutes):
+                await self._answer_callback_safely(query, text="Preview expired.")
+                self._clear_link_preview(context)
+                await self._edit_callback_message_safely(
+                    query,
+                    "That preview expired before it was saved. Please paste the link again.",
+                )
+                return State.AWAITING_LESSON
+
         save_archive = query.data == "link_save_archive"
         title = pending.get("title", "Untitled")
         await self._answer_callback_safely(query, text="Saving to Memory Palace...")
@@ -1126,12 +1234,14 @@ class MemoryPalaceBot:
         )
 
         try:
-            result = await asyncio.to_thread(
-                save_link_preview,
-                preview,
-                save_archive=save_archive,
-                edith_delay_seconds=0.0,
-            )
+            async with self._lesson_write_lock:
+                result = await asyncio.to_thread(
+                    save_link_preview,
+                    preview,
+                    save_archive=save_archive,
+                    edith_delay_seconds=0.0,
+                    db=self.db,
+                )
         except Exception as e:
             logger.error("Failed saving link preview for %s: %s", pending.get("source_url"), e)
             self._clear_link_preview(context)
@@ -1156,6 +1266,7 @@ class MemoryPalaceBot:
         receipt_text = (
             f"✅ Saved insights from {title}\n\n"
             f"Lessons saved: {result.edith_count}\n"
+            f"Duplicates skipped: {result.duplicate_count}\n"
             f"Local Memory: {result.local_memory_status}\n"
             f"Archive: {archive_status}"
         )
@@ -1650,10 +1761,10 @@ class MemoryPalaceBot:
         interval = timedelta(hours=self.REMINDER_INTERVAL_HOURS)
 
         if application.job_queue is None:
-            if self._reminder_task_started:
+            if self._reminder_task is not None and not self._reminder_task.done():
                 logger.info("Async reminder loop already running")
                 return
-            application.create_task(
+            self._reminder_task = asyncio.create_task(
                 self._run_async_reminder_loop(application, user_id, interval),
                 name=self.REMINDER_JOB_NAME,
             )
@@ -1678,6 +1789,21 @@ class MemoryPalaceBot:
         logger.info(
             f"Scheduled memory reminder every {self.REMINDER_INTERVAL_HOURS} hours"
         )
+
+    async def _shutdown_background_tasks(self, application: Application) -> None:
+        """Cancel fallback tasks that are not managed by PTB's job queue."""
+        del application
+        task = self._reminder_task
+        if task is None:
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        finally:
+            self._reminder_task = None
+            self._reminder_task_started = False
 
     async def _run_async_reminder_loop(
         self,
@@ -1778,6 +1904,7 @@ class MemoryPalaceBot:
             Application.builder()
             .token(self.token)
             .post_init(self._send_startup_message)
+            .post_shutdown(self._shutdown_background_tasks)
             .build()
         )
 
@@ -1911,6 +2038,10 @@ def main():
         level=log_level,
         format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
     )
+    # HTTP client INFO/DEBUG messages include the Telegram bot token in request
+    # URLs. Keep transport logs quiet even when application logging is verbose.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
 
     if args.discover:
         print("\n=== Discovery Mode ===")

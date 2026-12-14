@@ -195,6 +195,19 @@ defaults:
   memory_model_name: ""
   image_provider: ""
 
+# Complete-source lesson ingestion for Telegram links and the ingestion CLI.
+link_ingestion:
+  max_words: 50000
+  max_download_bytes: 26214400       # 25 MB
+  request_timeout_seconds: 20
+  analysis_timeout_seconds: 900
+  min_word_count: 75
+  chunk_tokens: 6000
+  chunk_overlap_tokens: 300
+  map_tier: "fast"
+  reduce_tier: "smart"
+  preview_ttl_minutes: 30
+
 # Research agent configuration
 research_agent_tool_calling_hint: "Ensure you are using a model that supports tool calling in config.yml"
 

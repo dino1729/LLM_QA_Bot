@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch, MagicMock
 from helper_functions.vector_store import SimpleVectorStore, Document
 from helper_functions.memory_palace_local import (
     save_memory,
+    save_source_copy,
     search_memories,
     reset_memory_palace,
     get_memory_palace_index_dir,
@@ -159,6 +160,44 @@ class TestSaveMemory:
                     model_name="LITELLM:test-model"
                 )
                 assert status == "Saved to Memory Palace"
+
+
+class TestSaveSourceCopy:
+    def test_identical_source_copy_is_idempotent(self, temp_memory_root, mock_get_client):
+        with patch("helper_functions.memory_palace_local.config") as mock_config:
+            mock_config.litellm_embedding = "test-embed-model"
+            source_ref = "https://example.com/source"
+            content = "A complete sentence about durable systems. " * 200
+
+            first = save_source_copy(
+                title="Complete Source",
+                content=content,
+                source_type="article",
+                source_ref=source_ref,
+                chunk_size=500,
+                overlap=50,
+            )
+            second = save_source_copy(
+                title="Complete Source",
+                content=content,
+                source_type="article",
+                source_ref=source_ref,
+                chunk_size=500,
+                overlap=50,
+            )
+
+            index_dir = temp_memory_root / "litellm__test-embed-model"
+            store = SimpleVectorStore(str(index_dir))
+            source_docs = [
+                data
+                for data in store.docs.values()
+                if data["metadata"].get("source_ref") == source_ref
+            ]
+
+            assert first.startswith("Saved complete source")
+            assert second == "Source already saved (unchanged)"
+            assert source_docs
+            assert len(source_docs) == source_docs[0]["metadata"]["chunk_count"]
 
 
 class TestSearchMemories:

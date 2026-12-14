@@ -6,10 +6,17 @@ import os
 import shutil
 import re
 import logging
+import hashlib
+import uuid
 from typing import List, Dict
 from datetime import datetime
 
-from helper_functions.vector_store import SimpleVectorStore, Document, StreamingResult
+from helper_functions.vector_store import (
+    SimpleVectorStore,
+    Document,
+    StreamingResult,
+    chunk_text,
+)
 from config import config
 from helper_functions.llm_client import get_client
 
@@ -101,6 +108,65 @@ def save_memory(
     store.insert(doc)
 
     return "Saved to Memory Palace"
+
+
+def save_source_copy(
+    title: str,
+    content: str,
+    source_type: str,
+    source_ref: str,
+    model_name: str = "LITELLM",
+    chunk_size: int = 6000,
+    overlap: int = 500,
+) -> str:
+    """Store a complete source as retrievable, idempotent chunks."""
+    normalized = re.sub(r"[ \t]+", " ", content or "").strip()
+    if not normalized:
+        raise ValueError("Cannot save an empty source copy")
+
+    provider = _resolve_provider(model_name)
+    embedding_model = _get_embedding_model(provider)
+    persist_dir = get_memory_palace_index_dir(provider, embedding_model)
+    client = _get_client_for_model(model_name)
+    store = SimpleVectorStore(persist_dir=persist_dir, embed_fn=client.get_embedding)
+
+    content_hash = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+    existing_ids = []
+    for doc_id, data in store.docs.items():
+        metadata = data.get("metadata", {})
+        if metadata.get("source_ref") != source_ref:
+            continue
+        if metadata.get("content_hash") == content_hash:
+            return "Source already saved (unchanged)"
+        existing_ids.append(doc_id)
+
+    chunks = chunk_text(normalized, chunk_size=chunk_size, overlap=overlap)
+    now = datetime.now().isoformat()
+    documents = []
+    for index, source_chunk in enumerate(chunks, 1):
+        documents.append(
+            Document(
+                doc_id=str(uuid.uuid4()),
+                text=(
+                    f"Title: {title}\n\n"
+                    f"Source content ({index}/{len(chunks)}):\n{source_chunk}\n\n"
+                    f"Source: {source_ref}"
+                ),
+                metadata={
+                    "source_type": source_type,
+                    "source_title": title,
+                    "source_ref": source_ref,
+                    "content_hash": content_hash,
+                    "chunk_index": index,
+                    "chunk_count": len(chunks),
+                    "created_at": now,
+                    "type": "source_copy",
+                },
+            )
+        )
+
+    store.replace_many(documents, existing_ids)
+    return f"Saved complete source ({len(chunks)} chunks)"
 
 
 def search_memories(

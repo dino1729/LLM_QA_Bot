@@ -549,6 +549,39 @@ Forget these 3 lessons? (They can be recovered if needed.)
 [Forget] [Cancel]
 ```
 
+#### Flow 6: Ingest a Complete Source Link
+```
+User: https://example.com/long-article
+EDITH: Analyzing link...
+       Extracting the complete source
+       Extracting candidates from section 2/4
+       Curating 13 final lessons
+
+EDITH: Proposed lessons:
+1. [strategy] ...
+2. [leadership] ...
+
+Existing duplicates skipped: 2
+[Save to Memory Palace] [Save + Archive] [Skip]
+```
+
+The link pipeline accepts public HTML articles, captioned YouTube videos, and
+direct PDFs. It processes up to 50,000 words using overlapping token chunks,
+uses the fast model for per-chunk extraction and the smart model for final
+curation, and selects 5, 8, 13, or 15 lessons based on source length. The
+preview contains the exact final lesson text, category, and provenance that
+will be stored. Authenticated/paywalled pages, private-network URLs, scanned
+PDFs without text, and YouTube videos without captions are rejected without
+writing anything.
+
+For a local Markdown, text, CSV, DOCX, or PDF file, run the same pipeline from
+the repository root. The CLI prints the exact final lessons and waits for
+approval before writing unless `--auto` is supplied:
+
+```bash
+python scripts/ingest_to_memory.py /absolute/path/to/lesson-source.md
+```
+
 ### Commands
 
 | Command | Description |

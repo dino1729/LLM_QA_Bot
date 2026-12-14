@@ -83,7 +83,7 @@ class WikiBuilder:
 
         self.council = LLMCouncil(
             entity_extractor_model=getattr(config, "wiki_entity_extractor_model", "gemini-3.1-pro"),
-            prose_synthesizer_model=getattr(config, "wiki_prose_synthesizer_model", "gpt-5.4-mini"),
+            prose_synthesizer_model=getattr(config, "wiki_prose_synthesizer_model", "gpt-5.6-terra"),
             cross_connector_model=getattr(config, "wiki_cross_connector_model", "glm-5"),
             contradiction_finder_model=getattr(config, "wiki_contradiction_finder_model", "kimi-2.5"),
             chairman_model=getattr(config, "wiki_chairman_model", "claude-opus-4-6"),
