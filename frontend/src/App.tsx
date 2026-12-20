@@ -6,8 +6,16 @@ import { ImageStudio } from './components/ImageStudio';
 import { MemoryPalace } from './components/MemoryPalace';
 import { MemoryWikiAtlas } from './components/MemoryWikiAtlas';
 
+const tools = [
+  { id: 'docqa', label: 'Document Q&A', shortLabel: 'Doc Q&A', Screen: DocumentQA },
+  { id: 'ai', label: 'AI Assistant', shortLabel: 'Assistant', Screen: AIAssistant },
+  { id: 'memory', label: 'Memory Palace', shortLabel: 'Memory', Screen: MemoryPalace },
+  { id: 'fun', label: 'Fun Tools', shortLabel: 'Tools', Screen: FunTools },
+  { id: 'image', label: 'Image Studio', shortLabel: 'Image', Screen: ImageStudio },
+] as const;
+
 function App() {
-  const [activeTab, setActiveTab] = useState('docqa');
+  const [activeTool, setActiveTool] = useState<(typeof tools)[number]>(tools[0]);
 
   if (window.location.pathname.startsWith('/wiki')) {
     return <MemoryWikiAtlas />;
@@ -17,82 +25,32 @@ function App() {
     <div className="container">
       <header className="header">
         <h1>Nexus Mind</h1>
-        <p className="subtitle">All Your AI Tools, One Intelligent Hub</p>
       </header>
 
-      <nav className="tabs">
-        <button 
-          className={`tab-btn ${activeTab === 'docqa' ? 'active' : ''}`}
-          onClick={() => setActiveTab('docqa')}
-        >
-          Document Q&A
-        </button>
-        <button 
-          className={`tab-btn ${activeTab === 'ai' ? 'active' : ''}`}
-          onClick={() => setActiveTab('ai')}
-        >
-          AI Assistant
-        </button>
-        <button 
-          className={`tab-btn ${activeTab === 'memory' ? 'active' : ''}`}
-          onClick={() => setActiveTab('memory')}
-        >
-          Memory Palace
-        </button>
-        <button 
-          className={`tab-btn ${activeTab === 'fun' ? 'active' : ''}`}
-          onClick={() => setActiveTab('fun')}
-        >
-          Fun Tools
-        </button>
-        <button 
-          className={`tab-btn ${activeTab === 'image' ? 'active' : ''}`}
-          onClick={() => setActiveTab('image')}
-        >
-          Image Studio
-        </button>
+      <nav className="tabs" aria-label="Tools">
+        {tools.map(tool => (
+          <button
+            key={tool.id}
+            type="button"
+            className="tab-btn"
+            aria-label={tool.label}
+            aria-pressed={activeTool === tool}
+            onClick={() => {
+              if (tool !== activeTool) {
+                setActiveTool(tool);
+                window.scrollTo(0, 0);
+              }
+            }}
+          >
+            <span className="tab-label-short">{tool.shortLabel}</span>
+            <span className="tab-label-full">{tool.label}</span>
+          </button>
+        ))}
       </nav>
 
       <main>
-        {activeTab === 'docqa' && <DocumentQA />}
-        {activeTab === 'ai' && <AIAssistant />}
-        {activeTab === 'memory' && <MemoryPalace />}
-        {activeTab === 'fun' && <FunTools />}
-        {activeTab === 'image' && <ImageStudio />}
+        <activeTool.Screen />
       </main>
-      
-      <footer style={{ position: 'relative' }}>
-        <div style={{
-          position: 'absolute',
-          top: 0,
-          left: '50%',
-          transform: 'translateX(-50%)',
-          width: '120px',
-          height: '1px',
-          background: 'linear-gradient(90deg, transparent, var(--accent-gold), transparent)',
-          opacity: 0.4
-        }}></div>
-        <p style={{ 
-          fontSize: '15px', 
-          fontWeight: 500,
-          letterSpacing: '0.3px',
-          marginBottom: '12px'
-        }}>
-          Powered by <strong style={{ 
-            color: 'var(--accent-gold)',
-            fontFamily: 'var(--font-display)',
-            fontWeight: 600
-          }}>Nexus Mind</strong> • {new Date().getFullYear()}
-        </p>
-        <p style={{ 
-          fontSize: '13px', 
-          opacity: 0.5,
-          fontWeight: 300,
-          letterSpacing: '0.5px'
-        }}>
-          Built with LiteLLM, Ollama, LlamaIndex & FastAPI
-        </p>
-      </footer>
     </div>
   );
 }

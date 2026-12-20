@@ -151,11 +151,11 @@ export function FunTools() {
   return (
     <div className="fun-tools">
       <div style={{ marginBottom: '32px', textAlign: 'center' }}>
-        <div className="pill-tabs" style={{ display: 'inline-flex' }}>
-          <button className={`pill-btn ${subTab === 'city' ? 'active' : ''}`} onClick={() => setSubTab('city')}>
+        <div className="pill-tabs">
+          <button className={`pill-btn ${subTab === 'city' ? 'active' : ''}`} aria-pressed={subTab === 'city'} onClick={() => setSubTab('city')}>
             ✈️ City Planner
           </button>
-          <button className={`pill-btn ${subTab === 'cravings' ? 'active' : ''}`} onClick={() => setSubTab('cravings')}>
+          <button className={`pill-btn ${subTab === 'cravings' ? 'active' : ''}`} aria-pressed={subTab === 'cravings'} onClick={() => setSubTab('cravings')}>
             🍽️ Cravings
           </button>
         </div>
@@ -163,21 +163,21 @@ export function FunTools() {
 
       {subTab === 'city' && (
         <div className="card">
-          <div className="card-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'nowrap' }}>
+          <div className="card-header">
             <h2 className="card-title" style={{ margin: 0 }}>✈️ Trip Planner</h2>
-            <div style={{ display: 'flex', gap: '8px', flexShrink: 0 }}>
+            <div className="model-controls">
               <select 
+                aria-label="Provider"
                 value={provider} 
                 onChange={e => handleProviderChange(e.target.value)}
-                style={{ minWidth: '120px', fontSize: '14px' }}
               >
                 <option value="litellm">LiteLLM</option>
                 <option value="ollama">Ollama</option>
               </select>
               <select 
+                aria-label="Model"
                 value={model} 
                 onChange={e => setModel(e.target.value)}
-                style={{ minWidth: '180px', fontSize: '14px' }}
                 disabled={loadingModels || availableModels.length === 0}
               >
                 {loadingModels ? (
@@ -212,7 +212,7 @@ export function FunTools() {
 
           <div style={{ 
             display: 'grid', 
-            gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', 
+            gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 12.5rem), 1fr))',
             gap: '16px', 
             marginBottom: '20px' 
           }}>
@@ -365,21 +365,21 @@ export function FunTools() {
 
       {subTab === 'cravings' && (
         <div className="card">
-          <div className="card-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'nowrap' }}>
+          <div className="card-header">
             <h2 className="card-title" style={{ margin: 0 }}>🍽️ Cravings Generator</h2>
-            <div style={{ display: 'flex', gap: '8px', flexShrink: 0 }}>
+            <div className="model-controls">
               <select 
+                aria-label="Provider"
                 value={provider} 
                 onChange={e => handleProviderChange(e.target.value)}
-                style={{ minWidth: '120px', fontSize: '14px' }}
               >
                 <option value="litellm">LiteLLM</option>
                 <option value="ollama">Ollama</option>
               </select>
               <select 
+                aria-label="Model"
                 value={model} 
                 onChange={e => setModel(e.target.value)}
-                style={{ minWidth: '180px', fontSize: '14px' }}
                 disabled={loadingModels || availableModels.length === 0}
               >
                 {loadingModels ? (

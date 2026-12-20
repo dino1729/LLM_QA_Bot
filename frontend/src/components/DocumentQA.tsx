@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
 import ReactMarkdown from 'react-markdown';
 import { api, isAbortError, isTimeoutError, type AnalyzeResponse, type CancellableApiCall } from '../api';
+import { ChatTranscript } from './ChatTranscript';
 
 export function DocumentQA() {
   const [subTab, setSubTab] = useState('video');
@@ -206,10 +207,7 @@ export function DocumentQA() {
   return (
     <div className="doc-qa" style={{ position: 'relative' }}>
       {notification && (
-        <div style={{
-          position: 'fixed',
-          bottom: '24px',
-          right: '24px',
+        <div className="notification" role="status" style={{
           background: notification.type === 'error' ? 'rgba(220, 38, 38, 0.9)' : 'rgba(16, 185, 129, 0.9)',
           color: 'white',
           padding: '12px 24px',
@@ -226,21 +224,17 @@ export function DocumentQA() {
         </div>
       )}
       <div className="card">
-        <div className="card-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'nowrap' }}>
-          <h2 className="card-title" style={{ margin: 0 }}>Analysis Configuration</h2>
-          <div style={{ display: 'flex', gap: '8px', flexShrink: 0 }}>
-            <select 
-              value={provider} 
-              onChange={e => handleProviderChange(e.target.value)}
-              style={{ minWidth: '120px', fontSize: '14px' }}
-            >
+        <div className="card-header">
+          <h2 className="card-title">Analysis Configuration</h2>
+          <div className="model-controls">
+            <select aria-label="Provider" value={provider} onChange={e => handleProviderChange(e.target.value)}>
               <option value="litellm">LiteLLM</option>
               <option value="ollama">Ollama</option>
             </select>
-            <select 
-              value={model} 
+            <select
+              aria-label="Model"
+              value={model}
               onChange={e => setModel(e.target.value)}
-              style={{ minWidth: '180px', fontSize: '14px' }}
               disabled={loadingModels || availableModels.length === 0}
             >
               {loadingModels ? (
@@ -259,9 +253,10 @@ export function DocumentQA() {
         <div style={{ marginBottom: '24px' }}>
           <div className="pill-tabs">
             {['video', 'article', 'file', 'media'].map(t => (
-              <button 
+              <button
                 key={t}
                 className={`pill-btn ${subTab === t ? 'active' : ''}`}
+                aria-pressed={subTab === t}
                 onClick={() => setSubTab(t)}
               >
                 {t.charAt(0).toUpperCase() + t.slice(1)}
@@ -270,51 +265,27 @@ export function DocumentQA() {
           </div>
         </div>
 
-        <div className="input-group" style={{ display: 'flex', gap: '12px', alignItems: 'flex-end' }}>
+        <div className="analysis-controls">
           {subTab === 'file' ? (
-            <div style={{ flex: 1 }}>
-              <label style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: '12px',
-                padding: '14px 18px',
-                background: 'rgba(0, 0, 0, 0.3)',
-                border: '1px solid var(--border-medium)',
-                borderRadius: 'var(--border-radius-sm)',
-                cursor: 'pointer',
-                transition: 'all var(--transition-base)',
-              }}
-              onMouseOver={e => {
-                e.currentTarget.style.borderColor = 'var(--accent-gold)';
-                e.currentTarget.style.background = 'rgba(0, 0, 0, 0.4)';
-              }}
-              onMouseOut={e => {
-                e.currentTarget.style.borderColor = 'var(--border-medium)';
-                e.currentTarget.style.background = 'rgba(0, 0, 0, 0.3)';
-              }}
-              >
-                <span style={{ fontSize: '20px' }}>📎</span>
-                <span style={{ 
-                  color: file ? 'var(--accent-gold)' : 'var(--text-muted)',
-                  fontSize: '15px',
-                  fontWeight: file ? 500 : 400
-                }}>
-                  {file ? file.name : 'Choose File'}
-                </span>
-                <input 
-                  type="file" 
-                  onChange={e => setFile(e.target.files?.[0] || null)}
-                  style={{ display: 'none' }}
-                />
-              </label>
-            </div>
+            <label className="analysis-source upload-control">
+              <span aria-hidden="true">📎</span>
+              <span>{file ? file.name : 'Choose file'}</span>
+              <input
+                className="visually-hidden"
+                type="file"
+                aria-label="Choose document"
+                onChange={e => setFile(e.target.files?.[0] || null)}
+              />
+            </label>
           ) : (
-            <input 
-              type="text" 
+            <input
+              className="analysis-source"
+              type="text"
+              inputMode="url"
+              aria-label={`${subTab} URL`}
               placeholder={`Enter ${subTab} URL...`}
               value={url}
               onChange={e => setUrl(e.target.value)}
-              style={{ flex: 1 }}
             />
           )}
           
@@ -338,7 +309,7 @@ export function DocumentQA() {
             </span>
           </label>
 
-          <button className="btn btn-primary" onClick={handleProcess} disabled={loading} style={{ minWidth: '140px' }}>
+          <button className="btn btn-primary" onClick={handleProcess} disabled={loading}>
             {loading ? (
               <>
                 <div className="loader"></div>
@@ -448,87 +419,29 @@ export function DocumentQA() {
           </div>
         </div>
         
-        <div className="chat-window" style={{ 
-          minHeight: '300px',
-          maxHeight: '70vh',
-          overflowY: 'auto', 
-          marginBottom: '24px', 
-          padding: '24px' 
+        <ChatTranscript messages={chatHistory}>
+          <p className="empty-state">Process a video, article, file, or media URL above, then ask questions about it here.</p>
+        </ChatTranscript>
+
+        <form className="chat-controls" onSubmit={event => {
+          event.preventDefault();
+          void handleAsk();
         }}>
-          {chatHistory.map((msg, i) => (
-            <div key={i} style={{ marginBottom: '24px', animation: 'slideUp 0.3s ease-out' }}>
-              <div style={{ textAlign: 'right', marginBottom: '8px' }}>
-                <span style={{ 
-                  background: 'linear-gradient(135deg, var(--accent-gold) 0%, var(--accent-gold-dark) 100%)', 
-                  color: 'black', 
-                  padding: '10px 18px', 
-                  borderRadius: '18px 18px 2px 18px', 
-                  display: 'inline-block', 
-                  fontWeight: 500,
-                  fontSize: '15px',
-                  maxWidth: '80%',
-                  boxShadow: '0 2px 8px var(--accent-glow)'
-                }}>
-                  {msg[0]}
-                </span>
-              </div>
-              <div style={{ textAlign: 'left' }}>
-                <div className="prose" style={{ 
-                  background: 'rgba(255,255,255,0.05)', 
-                  padding: '16px 20px', 
-                  borderRadius: '18px 18px 18px 2px', 
-                  display: 'inline-block', 
-                  maxWidth: '85%', 
-                  lineHeight: 1.7,
-                  fontSize: '15px',
-                  border: '1px solid var(--border-subtle)',
-                  textAlign: 'left',
-                  color: 'var(--text-primary)'
-                }}>
-                  <ReactMarkdown>{msg[1]}</ReactMarkdown>
-                </div>
-              </div>
-            </div>
-          ))}
-          {chatHistory.length === 0 && (
-            <div className="empty-state">
-              <p>Ask questions about your processed documents</p>
-              <p style={{ fontSize: '13px', marginTop: '8px', opacity: 0.7 }}>
-                Process a video, article, file, or media URL above to get started
-              </p>
-            </div>
-          )}
-        </div>
-        
-        <div className="chat-controls">
-          <input 
-            type="text" 
-            placeholder="Ask a question..." 
+          <input
+            type="text"
+            aria-label="Question about the document"
+            enterKeyHint="send"
+            placeholder="Ask a question…"
             value={message}
             onChange={e => setMessage(e.target.value)}
-            onKeyDown={e => e.key === 'Enter' && !e.shiftKey && !answering && handleAsk()}
-            style={{ flex: 1 }}
             disabled={answering}
           />
-          {answering && (
-            <button
-              className="btn btn-secondary"
-              onClick={handleStopAsk}
-              type="button"
-              style={{ minWidth: '86px' }}
-            >
-              Stop
-            </button>
+          {answering ? (
+            <button className="btn btn-secondary" type="button" onClick={handleStopAsk}>Stop</button>
+          ) : (
+            <button className="btn btn-primary" type="submit" disabled={!model || !result || !message.trim()}>Send</button>
           )}
-          <button 
-            className="btn btn-primary" 
-            onClick={handleAsk} 
-            disabled={answering || !result || !message.trim()}
-            style={{ minWidth: '100px' }}
-          >
-            {answering ? <div className="loader"></div> : 'Send'}
-          </button>
-        </div>
+        </form>
       </div>
     </div>
   );

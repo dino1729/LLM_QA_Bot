@@ -48,17 +48,17 @@ export function ImageStudio() {
   const [editFileUrl, setEditFileUrl] = useState('');
 
   const presetPrompts = [
-    { emoji: '🌆', text: 'A futuristic cityscape at sunset, synthwave style' },
-    { emoji: '🐶', text: 'A golden retriever wearing a space helmet, digital art' },
-    { emoji: '🍔', text: 'A giant cheeseburger resting on a mountaintop' },
-    { emoji: '🎨', text: 'A dense forest painted in watercolor style' }
+    { emoji: '🌆', label: 'Cityscape', text: 'A futuristic cityscape at sunset, synthwave style' },
+    { emoji: '🐶', label: 'Space dog', text: 'A golden retriever wearing a space helmet, digital art' },
+    { emoji: '🍔', label: 'Giant burger', text: 'A giant cheeseburger resting on a mountaintop' },
+    { emoji: '🎨', label: 'Watercolor', text: 'A dense forest painted in watercolor style' }
   ];
 
   const editPresets = [
-    { emoji: '🎨', text: 'Convert to Studio Ghibli animation style' },
-    { emoji: '📺', text: 'Turn the subjects into Simpsons characters' },
-    { emoji: '☃️', text: 'Turn the subjects into South Park characters' },
-    { emoji: '💥', text: 'Convert to comic book style with dramatic effects' }
+    { emoji: '🎨', label: 'Studio Ghibli', text: 'Convert to Studio Ghibli animation style' },
+    { emoji: '📺', label: 'The Simpsons', text: 'Turn the subjects into Simpsons characters' },
+    { emoji: '☃️', label: 'South Park', text: 'Turn the subjects into South Park characters' },
+    { emoji: '💥', label: 'Comic book', text: 'Convert to comic book style with dramatic effects' }
   ];
 
   const handleGenerate = async () => {
@@ -182,11 +182,11 @@ export function ImageStudio() {
   return (
     <div className="image-studio">
         <div style={{ marginBottom: '32px', textAlign: 'center' }}>
-          <div className="pill-tabs" style={{ display: 'inline-flex' }}>
-            <button className={`pill-btn ${mode === 'generate' ? 'active' : ''}`} onClick={() => setMode('generate')}>
+          <div className="pill-tabs">
+            <button className={`pill-btn ${mode === 'generate' ? 'active' : ''}`} aria-pressed={mode === 'generate'} onClick={() => setMode('generate')}>
               ✨ Generate
             </button>
-            <button className={`pill-btn ${mode === 'edit' ? 'active' : ''}`} onClick={() => setMode('edit')}>
+            <button className={`pill-btn ${mode === 'edit' ? 'active' : ''}`} aria-pressed={mode === 'edit'} onClick={() => setMode('edit')}>
               🎨 Edit
             </button>
           </div>
@@ -195,7 +195,7 @@ export function ImageStudio() {
         <div className="card">
             <div className="card-header">
                 <h2 className="card-title">{mode === 'generate' ? '✨ Generate Image' : '🎨 Edit Image'}</h2>
-                <select value={provider} onChange={e => setProvider(e.target.value)} style={{ width: 'auto' }}>
+                <select className="image-provider" aria-label="Image provider" value={provider} onChange={e => setProvider(e.target.value)}>
                     <option value="nvidia">NVIDIA (Stable Diffusion 3)</option>
                 </select>
             </div>
@@ -219,7 +219,7 @@ export function ImageStudio() {
                       <span>Upload Image to Edit</span>
                     </label>
                     
-                    <label style={{
+                    <label className="upload-control" style={{
                       display: 'flex',
                       flexDirection: 'column',
                       alignItems: 'center',
@@ -289,7 +289,7 @@ export function ImageStudio() {
                               marginTop: '8px',
                               fontStyle: 'italic'
                             }}>
-                              Click to change image
+                              Change image
                             </p>
                           </>
                         ) : (
@@ -300,7 +300,7 @@ export function ImageStudio() {
                               margin: 0,
                               fontWeight: 500
                             }}>
-                              Click to upload an image
+                              Choose an image
                             </p>
                             <p style={{
                               fontSize: '13px',
@@ -312,19 +312,20 @@ export function ImageStudio() {
                           </>
                         )}
                       </div>
-                      <input 
-                        type="file" 
+                      <input
+                        className="visually-hidden"
+                        type="file"
+                        aria-label="Upload image to edit"
                         onChange={e => e.target.files && handleUpload(e.target.files[0])}
                         accept="image/*"
                         disabled={uploading}
-                        style={{ display: 'none' }}
                       />
                     </label>
                 </div>
             )}
             
             <div style={{ marginBottom: '20px' }}>
-                <label style={{ 
+                <label htmlFor="image-prompt" style={{
                   display: 'block', 
                   fontSize: '14px', 
                   fontWeight: 500,
@@ -333,7 +334,8 @@ export function ImageStudio() {
                 }}>
                   Prompt
                 </label>
-                <textarea 
+                <textarea
+                    id="image-prompt"
                     value={prompt} 
                     onChange={e => setPrompt(e.target.value)} 
                     rows={3} 
@@ -341,85 +343,29 @@ export function ImageStudio() {
                 />
             </div>
             
-            <div style={{ display: 'flex', gap: '12px', marginBottom: '20px', flexWrap: 'wrap' }}>
-                <select value={size} onChange={e => setSize(e.target.value)} style={{ width: 'auto', minWidth: '140px' }}>
+            <div className="image-actions">
+                <select aria-label="Image size" value={size} onChange={e => setSize(e.target.value)}>
                     <option value="1024x1024">1024×1024 (Square)</option>
                     <option value="1024x1536">1024×1536 (Portrait)</option>
                     <option value="1536x1024">1536×1024 (Landscape)</option>
                 </select>
-                <div className="tooltip-container" style={{ flex: 1, minWidth: '140px' }}>
-                  <button className="btn btn-secondary" onClick={handleEnhance} disabled={enhancing} style={{ width: '100%' }}>
-                    {enhancing ? <div className="loader"></div> : '✨ Enhance Prompt'}
-                  </button>
-                  <span className="tooltip-text">Use AI to expand and improve your prompt with more detail</span>
-                </div>
-                <div className="tooltip-container" style={{ flex: 1, minWidth: '140px' }}>
-                  <button className="btn btn-secondary" onClick={handleSurprise} disabled={surprising} style={{ width: '100%' }}>
-                    {surprising ? <div className="loader"></div> : '🎁 Surprise Me'}
-                  </button>
-                  <span className="tooltip-text">Generate a random creative prompt to inspire you</span>
-                </div>
+                <button className="btn btn-secondary" onClick={handleEnhance} disabled={enhancing}>
+                    {enhancing ? 'Enhancing…' : 'Enhance prompt'}
+                </button>
+                <button className="btn btn-secondary" onClick={handleSurprise} disabled={surprising}>
+                    {surprising ? 'Loading…' : 'Surprise me'}
+                </button>
             </div>
-            
-            {/* Preset Buttons */}
-            {mode === 'generate' && (
-              <div style={{ 
-                display: 'grid', 
-                gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', 
-                gap: '8px', 
-                marginBottom: '20px' 
-              }}>
-                {presetPrompts.map((preset, i) => (
-                  <div key={i} className="tooltip-container" style={{ width: '100%' }}>
-                    <button
-                      onClick={() => setPrompt(preset.text)}
-                      className="btn btn-secondary"
-                      style={{ 
-                        fontSize: '20px',
-                        padding: '12px 16px',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        width: '100%'
-                      }}
-                    >
-                      {preset.emoji}
+
+            <div className="image-presets" role="group" aria-label="Prompt presets">
+                {(mode === 'generate' ? presetPrompts : editPresets).map(preset => (
+                    <button key={preset.label} type="button" className="btn btn-secondary" onClick={() => setPrompt(preset.text)}>
+                        <span aria-hidden="true">{preset.emoji}</span>
+                        {preset.label}
                     </button>
-                    <span className="tooltip-text">{preset.text}</span>
-                  </div>
                 ))}
-              </div>
-            )}
-            
-            {mode === 'edit' && (
-              <div style={{ 
-                display: 'grid', 
-                gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', 
-                gap: '8px', 
-                marginBottom: '20px' 
-              }}>
-                {editPresets.map((preset, i) => (
-                  <div key={i} className="tooltip-container" style={{ width: '100%' }}>
-                    <button
-                      onClick={() => setPrompt(preset.text)}
-                      className="btn btn-secondary"
-                      style={{ 
-                        fontSize: '20px',
-                        padding: '12px 16px',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        width: '100%'
-                      }}
-                    >
-                      {preset.emoji}
-                    </button>
-                    <span className="tooltip-text">{preset.text}</span>
-                  </div>
-                ))}
-              </div>
-            )}
-            
+            </div>
+
             {enhancedPrompt && (
                 <div style={{ 
                   marginBottom: '20px',

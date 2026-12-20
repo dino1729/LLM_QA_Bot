@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
-import ReactMarkdown from 'react-markdown';
+import { ChatTranscript } from './ChatTranscript';
 import { api, isAbortError, type MemoryMetadata } from '../api';
 
 interface RetrievedMemory {
@@ -173,30 +173,29 @@ export function MemoryPalace() {
   return (
     <div className="memory-palace">
       <div className="card">
-        <div className="card-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <h2 className="card-title" style={{ margin: 0 }}>🧠 Memory Palace</h2>
-          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-            <select 
-              value={provider} 
-              onChange={e => handleProviderChange(e.target.value)} 
-              style={{ minWidth: '120px', fontSize: '14px' }}
-            >
+        <div className="card-header">
+          <h2 className="card-title">Memory Palace</h2>
+          <div className="model-controls">
+            <select aria-label="Provider" value={provider} onChange={e => handleProviderChange(e.target.value)}>
               <option value="litellm">LiteLLM</option>
               <option value="ollama">Ollama</option>
             </select>
-            <select 
-              value={model} 
-              onChange={e => setModel(e.target.value)} 
-              style={{ minWidth: '180px', fontSize: '14px' }}
+            <select
+              aria-label="Model"
+              value={model}
+              onChange={e => setModel(e.target.value)}
               disabled={loadingModels || availableModels.length === 0}
             >
-              {loadingModels ? <option>Loading...</option> : availableModels.map(m => <option key={m} value={m}>{m}</option>)}
+              {loadingModels ? <option>Loading models…</option> : availableModels.length === 0 ? (
+                <option>No models available</option>
+              ) : availableModels.map(m => <option key={m} value={m}>{m}</option>)}
             </select>
+          </div>
+          <div className="card-actions">
             <button
               className="btn btn-secondary"
               onClick={handleRefreshChat}
               disabled={history.length === 0 && !message && retrievedMemories.length === 0 && !loading}
-              style={{ fontSize: '12px', padding: '8px 12px' }}
               type="button"
             >
               Refresh Chat
@@ -205,89 +204,40 @@ export function MemoryPalace() {
               className="btn btn-secondary"
               onClick={handleReset}
               disabled={resetting}
-              style={{ fontSize: '12px', padding: '8px 12px' }}
             >
               Reset Memory
             </button>
           </div>
         </div>
 
-        <div style={{ display: 'flex', gap: '20px', height: '600px' }}>
-          {/* Chat Area */}
-          <div style={{ flex: 2, display: 'flex', flexDirection: 'column' }}>
-            <div className="chat-window" style={{ flex: 1, overflowY: 'auto', marginBottom: '20px', padding: '20px' }}>
-              {history.map((msg, i) => (
-                <div key={i} style={{ marginBottom: '24px' }}>
-                  <div style={{ textAlign: 'right', marginBottom: '8px' }}>
-                    <span style={{ 
-                      background: 'var(--accent-gold)', 
-                      color: 'black', 
-                      padding: '8px 16px', 
-                      borderRadius: '16px 16px 2px 16px', 
-                      fontWeight: 500,
-                      display: 'inline-block'
-                    }}>
-                      {msg[0]}
-                    </span>
-                  </div>
-                  <div style={{ textAlign: 'left' }}>
-                    <div style={{ 
-                      background: 'rgba(255,255,255,0.05)', 
-                      padding: '12px 16px', 
-                      borderRadius: '16px 16px 16px 2px',
-                      border: '1px solid var(--border-subtle)'
-                    }}>
-                      <div className="prose"><ReactMarkdown>{msg[1]}</ReactMarkdown></div>
-                    </div>
-                  </div>
-                </div>
-              ))}
-              {history.length === 0 && (
-                <div className="empty-state" style={{ height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-muted)' }}>
-                  Ask questions about your saved memories...
-                </div>
-              )}
-            </div>
-            
-            <div className="chat-controls">
-              <input 
-                type="text" 
+        <div className="memory-layout">
+          <div>
+            <ChatTranscript messages={history}>
+              <p className="empty-state">Ask questions about your saved memories.</p>
+            </ChatTranscript>
+
+            <form className="chat-controls" onSubmit={event => {
+              event.preventDefault();
+              void handleSend();
+            }}>
+              <input
+                type="text"
+                aria-label="Question about your memories"
+                enterKeyHint="send"
+                placeholder="Search your memories…"
                 value={message}
                 onChange={e => setMessage(e.target.value)}
-                onKeyDown={e => e.key === 'Enter' && !loading && handleSend()}
-                placeholder="Search your memories..."
                 disabled={loading}
-                style={{ flex: 1 }}
               />
-              {loading && (
-                <button
-                  className="btn btn-secondary"
-                  onClick={handleStop}
-                  type="button"
-                  style={{ minWidth: '86px' }}
-                >
-                  Stop
-                </button>
+              {loading ? (
+                <button className="btn btn-secondary" type="button" onClick={handleStop}>Stop</button>
+              ) : (
+                <button className="btn btn-primary" type="submit" disabled={!model || !message.trim()}>Ask</button>
               )}
-              <button 
-                className="btn btn-primary"
-                onClick={handleSend}
-                disabled={loading || !message.trim()}
-              >
-                {loading ? 'Thinking...' : 'Ask'}
-              </button>
-            </div>
+            </form>
           </div>
 
-          {/* Retrieved Context Area */}
-          <div style={{ 
-            flex: 1, 
-            background: 'rgba(0,0,0,0.2)', 
-            borderRadius: 'var(--border-radius-md)', 
-            padding: '16px',
-            overflowY: 'auto',
-            border: '1px solid var(--border-subtle)'
-          }}>
+          <aside className="memory-context" aria-label="Retrieved context">
             <h3 style={{ marginTop: 0, fontSize: '16px', color: 'var(--text-secondary)' }}>Retrieved Context</h3>
             {retrievedMemories.length === 0 ? (
               <p style={{ fontSize: '13px', color: 'var(--text-muted)', fontStyle: 'italic' }}>
@@ -318,7 +268,7 @@ export function MemoryPalace() {
                 ))}
               </div>
             )}
-          </div>
+          </aside>
         </div>
       </div>
     </div>
