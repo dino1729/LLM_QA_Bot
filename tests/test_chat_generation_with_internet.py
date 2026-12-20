@@ -241,4 +241,3 @@ class TestInternetConnectedChatbot:
 
         assert result == "Comprehensive answer"
         mock_web.assert_called()
-

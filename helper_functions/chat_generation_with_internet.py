@@ -274,4 +274,3 @@ def internet_connected_chatbot(query, history, model_name, max_tokens, temperatu
         print(f"Error occurred while generating response: {str(e)}")
 
     return assistant_reply
-

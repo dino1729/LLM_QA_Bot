@@ -427,13 +427,13 @@ export function FunTools() {
               <span style={{ fontSize: '16px' }}>📍</span>
               <span>City</span>
             </label>
-            <input 
-              type="text" 
-              value={cravingCity} 
+            <input
+              type="text"
+              value={cravingCity}
               onChange={e => {
                 setCravingCity(e.target.value);
                 setCravingError(null); // Clear error when input changes
-              }} 
+              }}
               placeholder="e.g., Tokyo, Paris, New York..."
               style={{
                 fontSize: '16px',
@@ -443,11 +443,11 @@ export function FunTools() {
           </div>
 
           <div style={{ marginBottom: '20px' }}>
-            <label style={{ 
+            <label style={{
               display: 'flex',
               alignItems: 'center',
               gap: '8px',
-              fontSize: '12px', 
+              fontSize: '12px',
               fontWeight: 600,
               marginBottom: '10px',
               color: 'var(--text-primary)',
