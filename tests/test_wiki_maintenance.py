@@ -2,12 +2,11 @@
 import json
 import tarfile
 import pytest
-from pathlib import Path
 from unittest.mock import patch, MagicMock
 
 from wiki.backup import WikiBackup
 from wiki.indexer import WikiIndexer
-from wiki.lint import WikiLinter, LintReport
+from wiki.lint import WikiLinter
 from wiki.page_writer import PageWriter
 from wiki.entities import EntityRegistry
 
@@ -94,7 +93,6 @@ class TestWikiBackup:
     def test_list_backups(self, vault, backup_dir):
         backup = WikiBackup(vault, backup_dir, keep_last_n=5)
         # Create with distinct timestamps by patching
-        import time
         with patch("wiki.backup.datetime") as mock_dt:
             mock_dt.now.return_value.strftime.return_value = "20260414_100000"
             backup.create_tarball()
@@ -325,7 +323,6 @@ class TestWikiMaintenanceCadenceGuard:
     state file."""
 
     def _patch_wiki_config(self, enabled=True, run_with_cron=True):
-        from unittest.mock import MagicMock
         wc = MagicMock()
         wc.wiki_enabled = enabled
         wc.wiki_lint_run_with_newsletter_cron = run_with_cron
@@ -500,7 +497,6 @@ class TestWikiMaintenanceMutualExclusion:
     maintenance simultaneously."""
 
     def _patch_wiki_config(self, enabled=True, run_with_cron=True):
-        from unittest.mock import MagicMock
         wc = MagicMock()
         wc.wiki_enabled = enabled
         wc.wiki_lint_run_with_newsletter_cron = run_with_cron
@@ -548,3 +544,148 @@ class TestWikiMaintenanceMutualExclusion:
         with open(lock_path, "w") as fp:
             fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+
+
+class TestLintFrontmatterOnlyFixes:
+    @pytest.fixture
+    def vault(self, tmp_path):
+        vault = tmp_path / "vault"
+        for d in ["wiki/concepts", "raw/refs/legacy-schema"]:
+            (vault / d).mkdir(parents=True)
+        return vault
+
+    def _linter(self, vault):
+        registry = EntityRegistry(vault / "raw" / "refs" / "legacy-schema" / "entity_registry.json")
+        registry.load()
+        return WikiLinter(vault, registry, min_sources_medium=2)
+
+    def test_source_count_fix_leaves_body_text_alone(self, vault):
+        page = vault / "wiki" / "concepts" / "p.md"
+        page.write_text(
+            "---\ntitle: P\ntype: concept\ncategory: x\ncreated: '2026-01-01'\n"
+            "last_updated: '2026-01-01'\nsources: 5\ntags: []\n---\n# P\n\n"
+            "Based on primary sources: 12 studies.\n\n## Sources\n- [[a]]\n- [[b]]\n"
+        )
+        self._linter(vault).run(auto_fix=True)
+        text = page.read_text()
+        assert "primary sources: 12 studies" in text
+        assert "\nsources: 2\n" in text
+
+    def test_sources_subsection_not_counted(self, vault):
+        page = vault / "wiki" / "concepts" / "p.md"
+        page.write_text(
+            "---\ntitle: P\ntype: concept\ncategory: x\ncreated: '2026-01-01'\n"
+            "last_updated: '2026-01-01'\nsources: 1\ntags: []\n---\n# P\n\n"
+            "## Notes\n\n### Sources\n- inner 1\n- inner 2\n- inner 3\n\n## Sources\n- [[a]]\n"
+        )
+        report = self._linter(vault).run(auto_fix=False)
+        assert not [i for i in report.issues if i.category == "source_count"]
+
+    def test_confidence_fix_only_touches_frontmatter(self, vault):
+        page = vault / "wiki" / "concepts" / "p.md"
+        page.write_text(
+            "---\ntitle: P\ntype: concept\ncategory: x\ncreated: '2026-01-01'\n"
+            "last_updated: '2026-01-01'\nsources: 2\ntags: []\nconfidence: low\n---\n"
+            "# P\n\nOur confidence: low for now.\n\n## Sources\n- [[a]]\n- [[b]]\n"
+        )
+        self._linter(vault).run(auto_fix=True)
+        text = page.read_text()
+        assert "\nconfidence: medium\n" in text
+        assert "Our confidence: low for now." in text
+
+    def test_pipeline_schema_page_has_no_frontmatter_issues(self, vault, tmp_path):
+        from wiki.page_writer import PageMetadata
+
+        page = vault / "wiki" / "concepts" / "p.md"
+        PageWriter(vault).create_page(
+            page,
+            PageMetadata(title="P", entity_type="concept", category="x", sources=1),
+            "# P\n\n## Sources\n- [[a]]\n",
+        )
+        report = self._linter(vault).run(auto_fix=False)
+        assert not [i for i in report.issues if i.category == "frontmatter"]
+
+    def test_skill_schema_updated_field_accepted(self, vault):
+        page = vault / "wiki" / "concepts" / "p.md"
+        page.write_text(
+            "---\ntitle: P\ntype: concept\ncategory: x\ncreated: '2026-01-01'\n"
+            "updated: '2026-01-02'\nsources: []\ntags: []\n---\n# P\n"
+        )
+        report = self._linter(vault).run(auto_fix=False)
+        assert not [i for i in report.issues if i.category == "frontmatter"]
+
+    def test_missing_created_and_updated_are_auto_fixed(self, vault):
+        page = vault / "wiki" / "concepts" / "p.md"
+        page.write_text("---\ntitle: P\ntype: concept\ncategory: x\nsources: 0\ntags: []\n---\n# P\n")
+        report = self._linter(vault).run(auto_fix=True)
+        fm_issues = [i for i in report.issues if i.category == "frontmatter"]
+        assert {i.field_name for i in fm_issues} == {"created", "last_updated"}
+        assert all(i.fixed for i in fm_issues)
+        meta = PageWriter(vault).read_page_metadata(page)
+        assert meta.created and meta.last_updated
+        assert not [i for i in self._linter(vault).run(auto_fix=False).issues if i.category == "frontmatter"]
+
+    @pytest.mark.parametrize(
+        "fm",
+        ["title: X\ntags:", "title: 1984", "title: X\ntags: [ai, 2024]", "just a string"],
+    )
+    def test_malformed_frontmatter_does_not_crash_lint_or_index(self, vault, fm):
+        (vault / "wiki" / "concepts" / "bad.md").write_text(f"---\n{fm}\n---\n# Bad\n")
+        self._linter(vault).run(auto_fix=True)
+        WikiIndexer(vault).update_index()
+        assert (vault / "wiki" / "index.md").exists()
+
+
+class TestBackupSafety:
+    def test_keep_last_zero_keeps_new_backup(self, tmp_path):
+        vault = tmp_path / "vault"
+        vault.mkdir()
+        (vault / "a.md").write_text("x")
+        backup = WikiBackup(vault, tmp_path / "backups", keep_last_n=0)
+        tarball = backup.create_tarball()
+        assert tarball.exists()
+        assert backup.list_backups() == [tarball]
+
+    def test_failed_tarball_leaves_no_partial_backup(self, tmp_path):
+        vault = tmp_path / "vault"
+        vault.mkdir()
+        backup_dir = tmp_path / "backups"
+        backup = WikiBackup(vault, backup_dir, keep_last_n=3)
+        with patch("wiki.backup.tarfile.TarFile.add", side_effect=OSError("disk full")):
+            with pytest.raises(OSError):
+                backup.create_tarball()
+        assert backup.list_backups() == []
+        assert not list(backup_dir.iterdir())
+
+
+class TestClusterStability:
+    def _page(self, links):
+        body = "".join(f"- [[{l}]]\n" for l in links)
+        return f"---\ntitle: T\ntype: concept\n---\n# T\n\n## Key Insights\n{body}"
+
+    def test_one_way_links_form_single_cluster_regardless_of_order(self, tmp_path):
+        vault = tmp_path / "vault"
+        concepts = vault / "wiki" / "concepts"
+        concepts.mkdir(parents=True)
+        # a -> b, c -> b: only reachable together when links are undirected
+        (concepts / "a.md").write_text(self._page(["b"]))
+        (concepts / "b.md").write_text(self._page([]))
+        (concepts / "c.md").write_text(self._page(["b"]))
+        indexer = WikiIndexer(vault)
+        clusters = indexer._find_clusters(indexer._build_link_graph())
+        assert [c["members"] for c in clusters] == [["a", "b", "c"]]
+        assert clusters[0]["name"] == "B Cluster"
+
+    def test_generated_connections_page_excluded(self, tmp_path):
+        vault = tmp_path / "vault"
+        concepts = vault / "wiki" / "concepts"
+        concepts.mkdir(parents=True)
+        for name, links in {"a": ["b"], "b": [], "x": ["y"], "y": []}.items():
+            (concepts / f"{name}.md").write_text(self._page(links))
+        indexer = WikiIndexer(vault)
+        indexer.update_connections()
+        indexer.update_connections()
+        graph = indexer._build_link_graph()
+        assert "knowledge-connections" not in graph
+        members = [c["members"] for c in indexer._find_clusters(graph)]
+        assert members == [["a", "b"], ["x", "y"]]

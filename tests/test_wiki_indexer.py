@@ -1,9 +1,7 @@
 """Tests for wiki.indexer - WikiIndexer index and log operations."""
 import pytest
-from pathlib import Path
 
-from wiki.indexer import WikiIndexer, IndexEntry, LogEntry
-from wiki.page_writer import PageWriter
+from wiki.indexer import WikiIndexer, LogEntry
 
 
 SAMPLE_PAGE_A = """---
@@ -185,3 +183,20 @@ class TestWikiIndexer:
         assert "compound-interest" in graph
         # compound-interest links to Long-Term Thinking and Warren Buffett
         assert len(graph["compound-interest"]) >= 1
+
+
+class TestIndexIncludesQueries:
+    def test_queries_and_explicit_pages_indexed(self, tmp_path):
+        vault = tmp_path / "vault"
+        (vault / "wiki" / "concepts").mkdir(parents=True)
+        queries = vault / "outputs" / "queries"
+        queries.mkdir(parents=True)
+        (queries / "why-compound.md").write_text(
+            "---\ntitle: Why compound?\ntype: analysis\ncategory: analysis\n---\n# Why\n"
+        )
+        indexer = WikiIndexer(vault)
+        indexer.update_timeline()  # generated page must not be indexed
+        indexer.update_index()
+        content = (vault / "wiki" / "index.md").read_text()
+        assert "[[outputs/queries/why-compound|Why compound?]]" in content
+        assert "wiki-growth-timeline" not in content

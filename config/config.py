@@ -13,7 +13,9 @@ config_dir = os.path.dirname(os.path.abspath(__file__))
 
 # load yaml config
 with open(os.path.join(config_dir, "config.yml"), "r") as f:
-    config_yaml = yaml.safe_load(f)
+    # An empty config.yml parses to None; treat it as "no settings" so every
+    # .get() below falls back to its safe default instead of crashing.
+    config_yaml = yaml.safe_load(f) or {}
 
 # load .env config (if exists)
 env_path = os.path.join(config_dir, ".env")
@@ -131,6 +133,12 @@ nvidia_text_model = config_yaml.get("nvidia_text_model")
 # OpenAI Image Generation Configuration - no hardcoded defaults
 openai_image_model = config_yaml.get("openai_image_model")
 openai_image_enhancement_model = config_yaml.get("openai_image_enhancement_model")
+azure_image_api_version = config_yaml.get("azure_image_api_version", "2025-04-01-preview")
+image_request_timeout_seconds = config_yaml.get("image_request_timeout_seconds", 180)
+# Text LLM used for image prompt enhancement and "surprise me" prompts (via get_client)
+image_prompt_provider = config_yaml.get("image_prompt_provider", "litellm")
+image_prompt_tier = config_yaml.get("image_prompt_tier", "fast")
+image_prompt_model_name = config_yaml.get("image_prompt_model_name")
 
 # Whisper Configuration (for audio transcription)
 whisper_model_name = config_yaml.get("whisper_model_name")
@@ -138,6 +146,10 @@ whisper_model_name = config_yaml.get("whisper_model_name")
 # Riva TTS Configuration (for text-to-speech)
 # Empty string means use service default voice
 riva_tts_voice_name = config_yaml.get("riva_tts_voice_name", "")
+riva_grpc_uri = config_yaml.get("riva_grpc_uri", "grpc.nvcf.nvidia.com:443")
+riva_tts_function_id = config_yaml.get(
+    "riva_tts_function_id", "877104f7-e885-42b9-8de8-f6e4c6303969"
+)
 
 # Chatterbox TTS Configuration (GPU-accelerated on-device TTS)
 # All settings are required when using Chatterbox TTS - no hardcoded defaults
@@ -224,9 +236,6 @@ yahoo_id = config_yaml.get("yahoo_id")
 yahoo_app_password = config_yaml.get("yahoo_app_password")
 receiver_email = config_yaml.get("receiver_email", "")
 
-# Local TTS service URL (legacy local_text_to_speech endpoint)
-local_tts_url = config_yaml.get("local_tts_url", "")
-
 # Telegram Bot Token
 telegram_bot_token = config_yaml.get("telegram_bot_token")
 
@@ -234,13 +243,45 @@ telegram_bot_token = config_yaml.get("telegram_bot_token")
 memory_palace_config = config_yaml.get("memory_palace", {})
 memory_palace_telegram_user_id = memory_palace_config.get("telegram_user_id")
 memory_palace_provider = memory_palace_config.get("provider", "litellm")
-memory_palace_primary_model = memory_palace_config.get("primary_model", "gpt-5.4-mini")
+memory_palace_primary_model = memory_palace_config.get("primary_model", "gpt-5.6-terra")
 memory_palace_fallback_model = memory_palace_config.get("fallback_model", "claude-haiku-4-5")
 memory_palace_model_tier = memory_palace_config.get("model_tier", "fast")
 memory_palace_similarity_threshold = memory_palace_config.get("similarity_threshold", 0.75)
 memory_palace_recency_window_days = memory_palace_config.get("recency_window_days", 30)
 memory_palace_blend_with_generated = memory_palace_config.get("blend_with_generated", True)
 memory_palace_index_folder = memory_palace_config.get("index_folder", "./memory_palace/lessons_index")
+memory_palace_context_chars = memory_palace_config.get("context_chars", 24000)
+memory_palace_history_turns = memory_palace_config.get("history_turns", 6)
+
+# Supabase memory chat (LLM calls route through get_client; embeddings stay on Azure)
+supabase_memory_provider = config_yaml.get("supabase_memory_provider", "litellm")
+supabase_memory_tier = config_yaml.get("supabase_memory_tier", "smart")
+
+# Link ingestion configuration (Telegram and CLI)
+link_ingestion_config = config_yaml.get("link_ingestion", {})
+link_ingestion_max_words = link_ingestion_config.get("max_words", 50000)
+link_ingestion_max_download_bytes = link_ingestion_config.get(
+    "max_download_bytes", 25 * 1024 * 1024
+)
+link_ingestion_request_timeout_seconds = link_ingestion_config.get(
+    "request_timeout_seconds", 20
+)
+link_ingestion_analysis_timeout_seconds = link_ingestion_config.get(
+    "analysis_timeout_seconds", 900
+)
+link_ingestion_min_word_count = link_ingestion_config.get("min_word_count", 75)
+link_ingestion_chunk_tokens = link_ingestion_config.get("chunk_tokens", 6000)
+link_ingestion_chunk_overlap_tokens = link_ingestion_config.get(
+    "chunk_overlap_tokens", 300
+)
+link_ingestion_map_tier = link_ingestion_config.get("map_tier", "fast")
+link_ingestion_reduce_tier = link_ingestion_config.get("reduce_tier", "smart")
+link_ingestion_preview_ttl_minutes = link_ingestion_config.get(
+    "preview_ttl_minutes", 30
+)
+link_ingestion_max_parallel_requests = link_ingestion_config.get(
+    "max_parallel_requests", 6
+)
 
 # Knowledge Archive Configuration (indexed articles - part of Memory Palace superset)
 knowledge_archive_config = config_yaml.get("knowledge_archive", {})

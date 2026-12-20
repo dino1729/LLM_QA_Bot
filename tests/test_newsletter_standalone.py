@@ -20,7 +20,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 def load_newsletter_functions():
     """Dynamically load only the functions we need without triggering all imports"""
-    import importlib.util
     
     # Read the file and extract just the functions we need
     script_path = Path(__file__).parent.parent / "year_progress_and_news_reporter_litellm.py"
@@ -778,7 +777,7 @@ def test_html_rendering(bundle):
     
     print("✓ HTML rendering works correctly")
     print(f"  - HTML size: {len(html)} chars")
-    print(f"  - Using fonts: Playfair Display + Inter")
+    print("  - Using fonts: Playfair Display + Inter")
     
     return html
 

@@ -21,7 +21,7 @@ from pathlib import Path
 # Add the parent directory to the path to import helper_functions
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from helper_functions.tts_chatterbox import ChatterboxTTS, get_chatterbox_tts, split_text_for_chatterbox
+from helper_functions.tts_chatterbox import get_chatterbox_tts, split_text_for_chatterbox
 from config import config
 
 
@@ -85,7 +85,7 @@ def main():
     audio_prompt_path = args.audio_prompt or config.chatterbox_tts_audio_prompt_path
 
     print("=" * 60)
-    print(f"Chatterbox TTS Test")
+    print("Chatterbox TTS Test")
     print("=" * 60)
     print(f"Model type: {model_type}")
     print(f"Text: {args.text}")
@@ -110,14 +110,6 @@ def main():
             exaggeration=args.exaggeration or config.chatterbox_tts_exaggeration,
         )
 
-        # Get GPU memory info
-        gpu_info = tts.get_gpu_memory_info()
-        if gpu_info:
-            print(f"GPU memory allocated: {gpu_info['allocated_gb']:.2f} GB")
-            print(f"GPU memory reserved: {gpu_info['reserved_gb']:.2f} GB")
-            print(f"GPU memory total: {gpu_info['total_gb']:.2f} GB")
-            print()
-
         # Show how text will be split for synthesis
         chunks = split_text_for_chatterbox(args.text, max_chars=300)
         print(f"Text will be split into {len(chunks)} segment(s):")
@@ -133,7 +125,8 @@ def main():
         elif model_type == "multilingual":
             kwargs["language_id"] = args.language
 
-        success = tts.synthesize_to_file(args.text, args.output, **kwargs)
+        audio = tts.synthesize(args.text, **kwargs)
+        success = audio is not None and len(audio) > 0 and tts.save_audio(audio, args.output)
 
         if success:
             print(f"\nSuccess! Audio saved to: {args.output}")

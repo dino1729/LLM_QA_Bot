@@ -14,7 +14,6 @@
 
 - Backend setup: `python -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt`
 - Run backend (full UI): `python gradio_ui_full.py`
-- Run backend (Azure-focused UI): `python misc_scripts/azure_gradioui.py`
 - Fullstack bootstrap (builds frontend + runs backend): `./start_fullstack.sh`
 - Tests: `pytest tests -v` (use `-m "not slow"` or `-m "not integration"` as needed)
 - Frontend dev: `cd frontend && npm install && npm run dev`

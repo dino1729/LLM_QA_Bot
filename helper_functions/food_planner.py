@@ -3,7 +3,7 @@ Food/Craving Satisfier
 Uses unified LLM client via chat_generation
 """
 from config import config
-from helper_functions.chat_generation import generate_chat
+from helper_functions.chat_generation import generate_chat, normalize_model_name
 
 
 def craving_satisfier(city, food_craving, model_name=None):
@@ -19,8 +19,7 @@ def craving_satisfier(city, food_craving, model_name=None):
         Restaurant recommendations
     """
     # Use config default if no model specified
-    if model_name is None:
-        model_name = "LITELLM_SMART"
+    model_name = normalize_model_name(model_name or getattr(config, "default_cravings_model_name", None)) or "LITELLM_SMART"
     try:
         # If the food craving is "idk", generate a random food craving
         if food_craving.lower() in ["idk", "i don't know", "i don't know what i want", "i don't know what i want to eat", "i don't know what i want to eat."]:

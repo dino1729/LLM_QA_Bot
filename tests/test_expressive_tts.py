@@ -97,7 +97,7 @@ for i, test in enumerate(test_cases, 1):
             duration = len(audio_data) / tts.sample_rate
             print(f"   ✓ Success! Generated {duration:.2f}s audio → {output_path}")
         else:
-            print(f"   ✗ Failed to generate audio")
+            print("   ✗ Failed to generate audio")
 
     except Exception as e:
         print(f"   ✗ Error: {e}")

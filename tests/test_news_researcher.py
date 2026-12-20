@@ -4,7 +4,7 @@ Tests for the multi-model news gathering system
 """
 import pytest
 import asyncio
-from unittest.mock import Mock, MagicMock, patch, AsyncMock
+from unittest.mock import Mock, patch, AsyncMock
 from datetime import datetime
 
 
@@ -226,6 +226,38 @@ class TestScrapeAggregatorHeadlines:
         
         assert isinstance(result, list)
     
+    @patch('helper_functions.news_researcher.datetime')
+    @patch('helper_functions.news_researcher.extract_page_content')
+    def test_scrape_smol_uses_current_month_not_hardcoded(self, mock_scrape, mock_dt):
+        """Regression: smol.ai parsing must key off the current date, not 'December 2025'."""
+        from helper_functions.news_researcher import scrape_aggregator_headlines
+
+        mock_dt.now.return_value = datetime(2027, 3, 9)
+        mock_scrape.return_value = (
+            "Issues\n"
+            "Mar 09 2027 big model day\n"
+            "gpt claude gemini\n"
+            "A new open-weights model topped every leaderboard this morning. More text.\n"
+        )
+
+        result = scrape_aggregator_headlines("smol")
+
+        assert len(result) == 1
+        assert result[0]["title"].startswith("A new open-weights model topped every leaderboard")
+
+    @patch('helper_functions.news_researcher.datetime')
+    @patch('helper_functions.news_researcher.extract_page_content')
+    def test_scrape_smol_ignores_stale_year(self, mock_scrape, mock_dt):
+        from helper_functions.news_researcher import scrape_aggregator_headlines
+
+        mock_dt.now.return_value = datetime(2027, 3, 9)
+        mock_scrape.return_value = (
+            "Dec 08 2025 old issue\n"
+            "A stale issue summary that should not be picked up as fresh news. More.\n"
+        )
+
+        assert scrape_aggregator_headlines("smol") == []
+
     @patch('helper_functions.news_researcher.extract_page_content')
     def test_scrape_aggregator_failure(self, mock_scrape):
         """Test scraping aggregator with failure"""
@@ -238,37 +270,44 @@ class TestScrapeAggregatorHeadlines:
         assert result == []
 
 
-class TestSearchFreshSourcesPerplexity:
-    """Tests for search_fresh_sources() function"""
-    
-    @patch('helper_functions.news_researcher.extract_page_content')
-    @patch('helper_functions.news_researcher.search_with_perplexity')
+class TestSearchFreshSourcesAsync:
+    """Tests for search_fresh_sources_async() (the production search path)."""
+
+    @pytest.mark.asyncio
+    @patch('helper_functions.news_researcher.scrape_urls_parallel', new_callable=AsyncMock)
+    @patch('helper_functions.news_researcher.search_with_perplexity_async', new_callable=AsyncMock)
     @patch('helper_functions.news_researcher.log_debug_data')
-    def test_search_sources_success(self, mock_log, mock_search, mock_scrape):
-        """Test successful search"""
-        from helper_functions.news_researcher import search_fresh_sources
+    async def test_search_sources_success(self, mock_log, mock_search, mock_scrape):
+        from helper_functions.news_researcher import search_fresh_sources_async
 
         mock_search.return_value = [
             {"url": "https://news.com/1", "title": "News 1", "snippet": "Desc 1"},
             {"url": "https://news.com/2", "title": "News 2", "snippet": "Desc 2"},
         ]
-        mock_scrape.return_value = "# Article Content\nThis is today's news content."
-        
-        result = search_fresh_sources("AI news", limit=2)
-        
-        assert isinstance(result, list)
+        mock_scrape.return_value = [
+            {"url": "https://news.com/1", "content": "# Article\nToday's news content."},
+        ]
+
+        result = await search_fresh_sources_async(
+            Mock(), "AI news", set(), asyncio.Semaphore(2), limit=2
+        )
+
         assert len(result) == 2
-    
-    @patch('helper_functions.news_researcher.search_with_perplexity')
+        assert result[0]["markdown"].startswith("# Article")
+        # Unscraped URL falls back to the search snippet.
+        assert result[1]["markdown"] == "Desc 2"
+        assert "freshness_validated" not in result[0]
+
+    @pytest.mark.asyncio
+    @patch('helper_functions.news_researcher.search_with_perplexity_async', new_callable=AsyncMock)
     @patch('helper_functions.news_researcher.log_debug_data')
-    def test_search_sources_failure(self, mock_log, mock_search):
-        """Test search failure"""
-        from helper_functions.news_researcher import search_fresh_sources
-        
+    async def test_search_sources_failure_returns_empty(self, mock_log, mock_search):
+        from helper_functions.news_researcher import search_fresh_sources_async
+
         mock_search.side_effect = Exception("Search error")
-        
-        with pytest.raises(Exception):
-            search_fresh_sources("test query")
+
+        result = await search_fresh_sources_async(Mock(), "q", set(), asyncio.Semaphore(1))
+        assert result == []
 
 
 class TestSynthesizeNewsReport:
@@ -396,6 +435,30 @@ class TestGatherDailyNews:
         
         mock_run.assert_called_once()
         assert result == "News report"
+
+    @patch('helper_functions.news_researcher.asyncio.run')
+    def test_gather_daily_news_returns_none_on_exception(self, mock_run):
+        """Regression: failures must yield the None sentinel, never error text."""
+        from helper_functions.news_researcher import gather_daily_news
+
+        def _raise(coro):
+            coro.close()
+            raise RuntimeError("network down")
+
+        mock_run.side_effect = _raise
+
+        assert gather_daily_news(category="technology") is None
+
+    @pytest.mark.asyncio
+    @patch('helper_functions.news_researcher.search_fresh_sources_async', new_callable=AsyncMock)
+    @patch('helper_functions.news_researcher.scrape_aggregator_headlines')
+    async def test_gather_async_returns_none_when_no_sources(self, mock_agg, mock_search):
+        from helper_functions.news_researcher import gather_daily_news_async
+
+        mock_agg.return_value = []
+        mock_search.return_value = []
+
+        assert await gather_daily_news_async(category="india") is None
 
 
 class TestCategoryQueries:

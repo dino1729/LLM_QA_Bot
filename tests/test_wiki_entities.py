@@ -1,7 +1,6 @@
 """Tests for wiki.entities - EntityRegistry and slug utilities."""
 import json
 import pytest
-from pathlib import Path
 
 from wiki.entities import (
     EntityEntry,
@@ -184,3 +183,77 @@ class TestEntityRegistry:
         reg = EntityRegistry(registry_path=path)
         reg.load()
         assert reg.entity_count == 0
+
+
+class TestNonLatinNames:
+    def test_distinct_non_latin_names_get_distinct_slugs(self, tmp_path):
+        registry = EntityRegistry(tmp_path / "r.json")
+        a = registry.resolve("孙子兵法")  # Sunzi bingfa
+        b = registry.resolve("Толстой")  # Tolstoy
+        assert a != b
+        assert a.startswith("entity-") and b.startswith("entity-")
+        assert a != "unnamed"
+
+    def test_non_latin_slug_is_stable(self):
+        assert slugify("孙子") == slugify("孙子")
+
+    def test_empty_name_not_indexed_as_alias(self, tmp_path):
+        registry = EntityRegistry(tmp_path / "r.json")
+        registry.resolve("")
+        assert "" not in registry._alias_index
+        # A later punctuation-only name must not resolve through a shared "" key
+        assert registry.resolve("Compound Interest") == "compound-interest"
+
+
+class TestRegistryConcurrency:
+    def test_save_merges_entries_from_other_process(self, tmp_path):
+        path = tmp_path / "entity_registry.json"
+        first = EntityRegistry(path)
+        first.load()
+        second = EntityRegistry(path)
+        second.load()
+
+        first.resolve("Compound Interest")
+        first.save()
+        second.resolve("Game Theory")
+        second.save()
+
+        on_disk = json.loads(path.read_text())
+        assert {"compound-interest", "game-theory"} <= set(on_disk)
+
+    def test_current_process_entry_wins_and_aliases_union(self, tmp_path):
+        path = tmp_path / "entity_registry.json"
+        path.write_text(json.dumps({
+            "x": {"display_name": "Old", "entity_type": "concept", "aliases": ["disk-alias"], "category": "a"},
+        }))
+        registry = EntityRegistry(path)
+        registry._entries["x"] = EntityEntry("x", "New", "person", ("mem-alias",), "b")
+        registry.save()
+        data = json.loads(path.read_text())["x"]
+        assert data["display_name"] == "New"
+        assert data["entity_type"] == "person"
+        assert set(data["aliases"]) == {"mem-alias", "disk-alias"}
+
+    def test_threaded_resolve_and_save(self, tmp_path):
+        import threading
+        registry = EntityRegistry(tmp_path / "entity_registry.json")
+        errors = []
+
+        def worker(i):
+            try:
+                for j in range(30):
+                    registry.resolve(f"Concept {i} {j}")
+                    if j % 5 == 0:
+                        registry.save()
+                    registry.find_similar_entities("Concept")
+            except Exception as exc:  # pragma: no cover - failure path
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        registry.save()
+        assert not errors
+        assert len(json.loads(registry.registry_path.read_text())) == registry.entity_count

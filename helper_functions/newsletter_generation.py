@@ -22,18 +22,6 @@ def _extract_prompt_value(prompt: str, label: str) -> str:
     return inline_match.group(1).strip() if inline_match else ""
 
 
-def _extract_prompt_block(prompt: str, start_label: str, stop_labels: List[str]) -> str:
-    """Extract a block from the progress prompt until the next known section."""
-    start = prompt.find(start_label)
-    if start < 0:
-        return ""
-    block = prompt[start + len(start_label):]
-    stop_positions = [block.find(label) for label in stop_labels if block.find(label) >= 0]
-    if stop_positions:
-        block = block[:min(stop_positions)]
-    return block.strip()
-
-
 def _build_progress_script_fallback(user_message: str) -> str:
     """Build a deterministic spoken script when the LLM returns unusable text."""
     prompt = str(user_message or "")
@@ -45,7 +33,12 @@ def _build_progress_script_fallback(user_message: str) -> str:
     temperature = _extract_prompt_value(prompt, "- Temperature")
     conditions = _extract_prompt_value(prompt, "- Conditions")
 
-    quote_match = re.search(r'INSPIRATIONAL QUOTE:\s*\n"?(.+?)"?\s*-\s*(.+)', prompt, re.DOTALL)
+    # The author separator is a dash with whitespace on both sides (hyphen, en
+    # dash, or em dash) so hyphenated words like "Self-reliance" stay intact.
+    quote_match = re.search(
+        r'INSPIRATIONAL QUOTE:[ \t]*\n[ \t]*"?(.+?)"?\s+[-\u2013\u2014]\s+([^\n]+)',
+        prompt,
+    )
     quote_text = ""
     quote_author = ""
     if quote_match:
@@ -125,8 +118,16 @@ def load_persona_content(voice_persona: str, personas_dir: str = "personas") -> 
 
 
 def generate_gpt_response(user_message: str, llm_provider: str, model_tier: str, voice_persona: str = None, use_chatterbox: bool = False, model_name: str = None) -> str:
-    """Generate a speech-friendly response from EDITH (or persona when using Chatterbox)."""
-    client = get_client(provider=llm_provider, model_tier=model_tier, model_name=model_name)
+    """Generate a speech-friendly response from EDITH (or persona when using Chatterbox).
+
+    Never raises for LLM failures: falls back to a deterministic script built
+    from the prompt so the daily run still produces audio and email.
+    """
+    try:
+        client = get_client(provider=llm_provider, model_tier=model_tier, model_name=model_name)
+    except Exception as e:
+        logger.error("Could not create LLM client (%s); using deterministic fallback", e)
+        return _build_progress_script_fallback(user_message)
 
     # When Chatterbox is enabled with a persona, try to load detailed persona file
     if use_chatterbox and voice_persona:
@@ -196,11 +197,15 @@ Do NOT include meta-commentary like "The user wants..." - just speak directly to
         {"role": "user", "content": str(user_message)},
     ]
 
-    message = client.chat_completion(
-        messages=conversation,
-        max_tokens=2500,
-        temperature=0.4,
-    )
+    try:
+        message = client.chat_completion(
+            messages=conversation,
+            max_tokens=2500,
+            temperature=0.4,
+        )
+    except Exception as e:
+        logger.error("Progress script generation failed (%s); using deterministic fallback", e)
+        return _build_progress_script_fallback(user_message)
 
     cleaned = (message or "").strip()
 
@@ -337,11 +342,13 @@ def generate_newsletter_sections(
         return generate_fallback_newsletter_sections()
 
     sections = parse_newsletter_text_to_sections(newsletter_text)
-    has_content = all(len(sections[key]) > 0 for key in ["tech", "financial", "india"])
-
-    if not has_content:
-        logger.warning("Parsed newsletter sections incomplete, using fallback")
-        return generate_fallback_newsletter_sections()
+    fallback_sections = None
+    for key in ("tech", "financial", "india"):
+        if not sections.get(key):
+            if fallback_sections is None:
+                fallback_sections = generate_fallback_newsletter_sections()
+            logger.warning("Parsed newsletter section '%s' is empty, using fallback for it", key)
+            sections[key] = fallback_sections[key]
 
     logger.info(
         "Successfully generated newsletter sections: tech=%s, financial=%s, india=%s",

@@ -34,7 +34,9 @@ pyloudnorm           # Audio normalization (LUFS)
 # Tests
 pytest
 pytest-dotenv
+pytest-asyncio
 lxml_html_clean
 
 # Telegram Bot
 python-telegram-bot>=20.0
+filelock

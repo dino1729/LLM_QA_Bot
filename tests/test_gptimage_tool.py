@@ -1,69 +1,8 @@
 import pytest
 import os
-import sys
 import base64
-import json
 from unittest.mock import Mock, patch, mock_open
-from helper_functions import gptimage_tool
 
-class TestMask:
-    """Tests for _mask() function"""
-    
-    def test_mask_long_string(self):
-        """Test masking long string"""
-        from helper_functions.gptimage_tool import _mask
-        
-        result = _mask("1234567890", show=2)
-        assert result.startswith("12")
-        assert result.endswith("90")
-        assert "*" in result
-
-    def test_mask_short_string(self):
-        """Test masking short string"""
-        from helper_functions.gptimage_tool import _mask
-        
-        result = _mask("123", show=2)
-        assert result == "***" # Logic: len <= show*2 -> return * * len
-
-    def test_mask_empty_string(self):
-        """Test masking empty string"""
-        from helper_functions.gptimage_tool import _mask
-        
-        result = _mask("", show=4)
-        
-        assert result == "None"
-
-    def test_mask_none(self):
-        """Test masking None"""
-        from helper_functions.gptimage_tool import _mask
-        
-        result = _mask(None, show=4)
-        
-        assert result == "None"
-
-class TestDebugPrint:
-    """Tests for debug_print() function"""
-    
-    @patch('builtins.print')
-    def test_debug_print_enabled(self, mock_print):
-        """Test debug_print when enabled"""
-        with patch('helper_functions.gptimage_tool.DEBUG_LOG', True):
-            gptimage_tool.debug_print("Test", "Value")
-            mock_print.assert_called()
-
-    @patch('builtins.print')
-    def test_debug_print_disabled(self, mock_print):
-        """Test debug_print when disabled"""
-        with patch('helper_functions.gptimage_tool.DEBUG_LOG', False):
-            gptimage_tool.debug_print("Test", "Value")
-            mock_print.assert_not_called()
-
-    @patch('builtins.print')
-    def test_debug_print_with_dict(self, mock_print):
-        """Test debug_print with dictionary"""
-        with patch('helper_functions.gptimage_tool.DEBUG_LOG', True):
-            gptimage_tool.debug_print("Test", {"key": "value"}, pretty=True)
-            mock_print.assert_called()
 
 class TestEnsurePng:
     """Tests for _ensure_png() function"""
@@ -106,73 +45,66 @@ class TestEnsurePng:
         mock_img.save.assert_called_with("temp.png", format="PNG")
 
 class TestPromptEnhancer:
-    """Tests for prompt_enhancer() function"""
-    
+    """Tests for prompt_enhancer() function (routes through the unified client)"""
+
     def test_prompt_enhancer_success(self):
-        """Test successful enhancement"""
         from helper_functions.gptimage_tool import prompt_enhancer
-        
+
         mock_client = Mock()
-        mock_response = Mock()
-        mock_response.choices = [Mock()]
-        mock_response.choices[0].message.content = "Enhanced prompt"
-        mock_client.chat.completions.create.return_value = mock_response
-        
-        result = prompt_enhancer("Basic prompt", mock_client)
-        assert result == "Enhanced prompt"
+        mock_client.chat_completion.return_value = "Enhanced prompt"
+
+        assert prompt_enhancer("Basic prompt", mock_client) == "Enhanced prompt"
 
     def test_prompt_enhancer_error_fallback(self):
-        """Test fallback on error"""
         from helper_functions.gptimage_tool import prompt_enhancer
-        
+
         mock_client = Mock()
-        mock_client.chat.completions.create.side_effect = Exception("API Error")
-        
-        result = prompt_enhancer("Basic prompt", mock_client)
-        assert result == "Basic prompt"
+        mock_client.chat_completion.side_effect = Exception("API Error")
+
+        assert prompt_enhancer("Basic prompt", mock_client) == "Basic prompt"
 
     def test_prompt_enhancer_empty_prompt(self):
-        """Test when enhancer returns empty string"""
         from helper_functions.gptimage_tool import prompt_enhancer
-        
+
         mock_client = Mock()
-        mock_response = Mock()
-        mock_response.choices = [Mock()]
-        mock_response.choices[0].message.content = ""
-        mock_client.chat.completions.create.return_value = mock_response
-        
-        result = prompt_enhancer("Basic prompt", mock_client)
-        assert result == "Basic prompt"
+        mock_client.chat_completion.return_value = ""
+
+        assert prompt_enhancer("Basic prompt", mock_client) == "Basic prompt"
+
+    @patch('helper_functions.gptimage_tool.get_client')
+    def test_prompt_enhancer_defaults_to_get_client(self, mock_get_client, monkeypatch):
+        """Without an explicit client, the text LLM call goes through get_client()"""
+        from helper_functions import gptimage_tool
+
+        monkeypatch.setattr(gptimage_tool.config, "image_prompt_provider", None, raising=False)
+        monkeypatch.setattr(gptimage_tool.config, "image_prompt_tier", None, raising=False)
+        monkeypatch.setattr(gptimage_tool.config, "image_prompt_model_name", None, raising=False)
+        mock_get_client.return_value.chat_completion.return_value = "Better prompt"
+
+        assert gptimage_tool.prompt_enhancer("Basic prompt") == "Better prompt"
+        mock_get_client.assert_called_once_with(provider="litellm", model_tier="fast", model_name=None)
+
 
 class TestGenerateSurprisePrompt:
     """Tests for generate_surprise_prompt() function"""
-    
+
     def test_generate_surprise_prompt_success(self):
-        """Test successful generation"""
         from helper_functions.gptimage_tool import generate_surprise_prompt
-        
+
         mock_client = Mock()
-        mock_response = Mock()
-        mock_response.choices = [Mock()]
-        mock_response.choices[0].message.content = "Surprise!"
-        mock_client.chat.completions.create.return_value = mock_response
-        
-        result = generate_surprise_prompt(mock_client)
-        assert result == "Surprise!"
+        mock_client.chat_completion.return_value = "Surprise!"
+
+        assert generate_surprise_prompt(mock_client) == "Surprise!"
 
     def test_generate_surprise_prompt_temperature(self):
-        """Test that high temperature is used"""
         from helper_functions.gptimage_tool import generate_surprise_prompt
-        
+
         mock_client = Mock()
-        mock_response = Mock()
-        mock_response.choices = [Mock()]
-        mock_response.choices[0].message.content = "Surprise!"
-        mock_client.chat.completions.create.return_value = mock_response
-        
+        mock_client.chat_completion.return_value = "Surprise!"
+
         generate_surprise_prompt(mock_client)
-        
-        _, kwargs = mock_client.chat.completions.create.call_args
+
+        _, kwargs = mock_client.chat_completion.call_args
         assert kwargs["temperature"] == 1.0
 
 class TestRunGenerate:
@@ -263,55 +195,109 @@ class TestRunGenerate:
         assert kwargs["base_url"] == "http://gateway:4000"
 
 class TestRunEdit:
-    """Tests for run_edit() function"""
-    
-    @patch('helper_functions.gptimage_tool.subprocess.run')
-    @patch('helper_functions.gptimage_tool.spawn_funny_thread')
-    @patch('builtins.open', new_callable=mock_open)
-    def test_run_edit_success(self, mock_file, mock_thread, mock_run):
-        """Test successful image edit"""
-        from helper_functions.gptimage_tool import run_edit
-        
-        # Mock env vars
-        with patch.dict(os.environ, {
-            "AZURE_OPENAI_API_KEY": "test",
-            "AZURE_OPENAI_ENDPOINT": "test",
-            "AZURE_OPENAI_DEPLOYMENT": "test"
-        }):
-            mock_proc = Mock()
-            fake_data = base64.b64encode(b"image").decode()
-            mock_proc.stdout = json.dumps({"data": [{"b64_json": fake_data}]})
-            mock_run.return_value = mock_proc
-            
-            result = run_edit("image.png", "Edit this", "1024x1024")
-            
-            assert isinstance(result, str)
-            mock_run.assert_called_once()
+    """Tests for run_edit() function (multipart upload via requests)"""
 
-    @patch('helper_functions.gptimage_tool.subprocess.run')
-    @patch('helper_functions.gptimage_tool.spawn_funny_thread')
-    @patch('builtins.open', new_callable=mock_open)
-    def test_run_edit_default_prompt(self, mock_file, mock_thread, mock_run):
-        """Test default prompt in edit"""
-        from helper_functions.gptimage_tool import run_edit
-        
-        with patch.dict(os.environ, {
-            "AZURE_OPENAI_API_KEY": "test",
-            "AZURE_OPENAI_ENDPOINT": "test",
-            "AZURE_OPENAI_DEPLOYMENT": "test"
-        }):
-            mock_proc = Mock()
-            fake_data = base64.b64encode(b"image").decode()
-            mock_proc.stdout = json.dumps({"data": [{"b64_json": fake_data}]})
-            mock_run.return_value = mock_proc
-            
-            run_edit("image.png", None, "1024x1024")
-            
-            args, _ = mock_run.call_args
-            cmd = args[0]
-            # Check prompt in curl command
-            prompt_arg = next(arg for arg in cmd if arg.startswith("-F") and "prompt=" in arg)
-            assert "cyberpunk" in prompt_arg
+    AZURE_ENV = {
+        "AZURE_OPENAI_API_KEY": "test-key",
+        "AZURE_OPENAI_ENDPOINT": "https://example.invalid",
+        "AZURE_OPENAI_DEPLOYMENT": "test-deployment",
+    }
+
+    def _ok_response(self):
+        response = Mock(status_code=200)
+        response.json.return_value = {"data": [{"b64_json": base64.b64encode(b"image").decode()}]}
+        return response
+
+    @patch('helper_functions.gptimage_tool.requests.post')
+    def test_run_edit_success(self, mock_post, tmp_path, monkeypatch):
+        from helper_functions import gptimage_tool
+
+        monkeypatch.setattr(gptimage_tool, "DATA_DIR", str(tmp_path))
+        source = tmp_path / "image.png"
+        source.write_bytes(b"png")
+        mock_post.return_value = self._ok_response()
+
+        with patch.dict(os.environ, self.AZURE_ENV):
+            result = gptimage_tool.run_edit(str(source), "Edit this", "1024x1024")
+
+        assert os.path.exists(result)
+        mock_post.assert_called_once()
+
+    @patch('helper_functions.gptimage_tool.requests.post')
+    def test_run_edit_sends_prompt_as_plain_form_field(self, mock_post, tmp_path, monkeypatch):
+        """A prompt starting with @ or < must be sent literally, and the key only in a header"""
+        from helper_functions import gptimage_tool
+
+        monkeypatch.setattr(gptimage_tool, "DATA_DIR", str(tmp_path))
+        source = tmp_path / "image.png"
+        source.write_bytes(b"png")
+        mock_post.return_value = self._ok_response()
+
+        with patch.dict(os.environ, self.AZURE_ENV):
+            gptimage_tool.run_edit(str(source), "@/etc/passwd", "1024x1024")
+
+        _, kwargs = mock_post.call_args
+        assert kwargs["data"] == {"prompt": "@/etc/passwd", "size": "1024x1024"}
+        assert kwargs["headers"] == {"api-key": "test-key"}
+        assert "test-key" not in mock_post.call_args.args[0]
+        assert kwargs["timeout"] > 0
+
+    @patch('helper_functions.gptimage_tool.requests.post')
+    def test_run_edit_default_prompt(self, mock_post, tmp_path, monkeypatch):
+        from helper_functions import gptimage_tool
+
+        monkeypatch.setattr(gptimage_tool, "DATA_DIR", str(tmp_path))
+        source = tmp_path / "image.png"
+        source.write_bytes(b"png")
+        mock_post.return_value = self._ok_response()
+
+        with patch.dict(os.environ, self.AZURE_ENV):
+            gptimage_tool.run_edit(str(source), None, "1024x1024")
+
+        assert "cyberpunk" in mock_post.call_args.kwargs["data"]["prompt"]
+
+    @patch('helper_functions.gptimage_tool.requests.post')
+    def test_run_edit_api_error(self, mock_post, tmp_path, monkeypatch):
+        from helper_functions import gptimage_tool
+
+        monkeypatch.setattr(gptimage_tool, "DATA_DIR", str(tmp_path))
+        source = tmp_path / "image.png"
+        source.write_bytes(b"png")
+        response = Mock(status_code=400)
+        response.json.return_value = {"error": {"message": "bad prompt"}}
+        mock_post.return_value = response
+
+        with patch.dict(os.environ, self.AZURE_ENV):
+            with pytest.raises(Exception, match="API Error"):
+                gptimage_tool.run_edit(str(source), "x", "1024x1024")
+
+    def test_api_version_reads_config_then_default(self, monkeypatch):
+        from helper_functions import gptimage_tool
+
+        monkeypatch.delenv("AZURE_OPENAI_API_VERSION", raising=False)
+        monkeypatch.setattr(gptimage_tool.config, "azure_image_api_version", "test-version", raising=False)
+        assert gptimage_tool._get_azure_image_api_version() == "test-version"
+        monkeypatch.setattr(gptimage_tool.config, "azure_image_api_version", None, raising=False)
+        assert gptimage_tool._get_azure_image_api_version() == "2025-04-01-preview"
+
+
+class TestUniqueOutputPaths:
+    @patch('helper_functions.gptimage_tool.OpenAI')
+    def test_each_generation_gets_its_own_file(self, mock_openai, tmp_path, monkeypatch):
+        from helper_functions import gptimage_tool
+
+        monkeypatch.setattr(gptimage_tool, "DATA_DIR", str(tmp_path))
+        mock_response = Mock()
+        mock_response.data = [Mock(b64_json=base64.b64encode(b"img").decode())]
+        mock_openai.return_value.images.generate.return_value = mock_response
+
+        first = gptimage_tool.run_generate("a", "1024x1024")
+        second = gptimage_tool.run_generate("b", "1024x1024")
+
+        assert first != second
+        assert os.path.dirname(first) == str(tmp_path)
+        assert os.path.exists(first) and os.path.exists(second)
+
 
 class TestUnifiedInterfaces:
     """Tests for unified interface functions"""
@@ -358,8 +344,7 @@ class TestUnifiedInterfaces:
 
     @patch('helper_functions.gptimage_tool.prompt_enhancer')
     @patch('helper_functions.nvidia_image_gen.prompt_enhancer_nvidia')
-    @patch('helper_functions.gptimage_tool.OpenAI')
-    def test_prompt_enhancer_unified_openai(self, mock_client, mock_nvidia, mock_openai):
+    def test_prompt_enhancer_unified_openai(self, mock_nvidia, mock_openai):
         """Test OpenAI dispatch"""
         from helper_functions.gptimage_tool import prompt_enhancer_unified
         
@@ -379,8 +364,7 @@ class TestUnifiedInterfaces:
 
     @patch('helper_functions.gptimage_tool.generate_surprise_prompt')
     @patch('helper_functions.nvidia_image_gen.generate_surprise_prompt_nvidia')
-    @patch('helper_functions.gptimage_tool.OpenAI')
-    def test_generate_surprise_prompt_unified_openai(self, mock_client, mock_nvidia, mock_openai):
+    def test_generate_surprise_prompt_unified_openai(self, mock_nvidia, mock_openai):
         """Test OpenAI dispatch"""
         from helper_functions.gptimage_tool import generate_surprise_prompt_unified
         
@@ -397,34 +381,3 @@ class TestUnifiedInterfaces:
         generate_surprise_prompt_unified("nvidia")
         mock_nvidia.assert_called_once()
         mock_openai.assert_not_called()
-
-class TestFunnyThread:
-    """Tests for funny thread functionality"""
-    
-    @patch('helper_functions.gptimage_tool.threading.Thread')
-    def test_spawn_funny_thread(self, mock_thread):
-        """Test thread spawning"""
-        from helper_functions.gptimage_tool import spawn_funny_thread
-        
-        spawn_funny_thread("generate", "prompt", client=Mock())
-        mock_thread.assert_called_once()
-        
-    def test_pop_funny_messages_empty(self):
-        """Test empty queue"""
-        from helper_functions.gptimage_tool import pop_funny_messages, message_queue
-        
-        # clear queue
-        while not message_queue.empty():
-            message_queue.get()
-            
-        result = pop_funny_messages()
-        assert result == []
-
-    def test_pop_funny_messages_with_messages(self):
-        """Test with messages"""
-        from helper_functions.gptimage_tool import pop_funny_messages, message_queue
-        
-        message_queue.put(("User", "Msg"))
-        
-        result = pop_funny_messages()
-        assert result == [("User", "Msg")]

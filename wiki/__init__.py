@@ -12,7 +12,10 @@ Three layers (llm-wiki skill architecture):
 """
 import logging
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
+
+if TYPE_CHECKING:
+    from wiki.builder import WikiBuilder
 
 logger = logging.getLogger(__name__)
 
@@ -24,21 +27,16 @@ def get_wiki_builder() -> Optional["WikiBuilder"]:
     """Get the singleton WikiBuilder, or None if wiki is disabled."""
     global _wiki_builder
 
-    from config import config
-
-    wiki_config = getattr(config, "wiki_config_data", None)
-    if wiki_config is None:
-        # Load from config module
-        try:
-            from config import wiki_config as wc
-            if not wc.wiki_enabled:
-                return None
-        except (ImportError, AttributeError):
+    try:
+        from config import wiki_config as wc
+        if not wc.wiki_enabled:
             return None
+    except (ImportError, AttributeError):
+        return None
 
     if _wiki_builder is None:
         try:
-            from config import wiki_config as wc
+            # Imported lazily so web_atlas importers never pull in the LLM stack.
             from wiki.builder import WikiBuilder
 
             vault_path = Path(wc.wiki_vault_path)

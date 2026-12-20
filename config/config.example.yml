@@ -28,9 +28,6 @@ yahoo_id: ""
 yahoo_app_password: ""
 receiver_email: ""
 
-# Local TTS service (legacy local_text_to_speech endpoint)
-local_tts_url: ""
-
 # LiteLLM
 litellm_base_url: ""
 litellm_api_key: ""
@@ -101,6 +98,11 @@ nvidia_text_model: ""
 # OpenAI Image Generation
 openai_image_model: ""
 openai_image_enhancement_model: ""
+azure_image_api_version: "2025-04-01-preview"
+image_request_timeout_seconds: 180
+image_prompt_provider: "litellm"     # Text LLM for image prompt enhance/surprise
+image_prompt_tier: "fast"
+image_prompt_model_name: ""          # Optional explicit model; overrides tier
 
 # Whisper (for audio transcription)
 whisper_model_name: ""
@@ -108,6 +110,8 @@ whisper_model_name: ""
 # Riva TTS (for text-to-speech)
 # Leave empty to use Riva service default voice
 riva_tts_voice_name: ""
+riva_grpc_uri: "grpc.nvcf.nvidia.com:443"
+riva_tts_function_id: "877104f7-e885-42b9-8de8-f6e4c6303969"
 
 # Chatterbox TTS (GPU-accelerated on-device TTS)
 # All settings below are REQUIRED when using Chatterbox TTS - no hardcoded defaults
@@ -194,6 +198,24 @@ defaults:
   cravings_model_name: ""
   memory_model_name: ""
   image_provider: ""
+
+# Complete-source lesson ingestion for Telegram links and the ingestion CLI.
+link_ingestion:
+  max_words: 50000
+  max_download_bytes: 26214400       # 25 MB
+  request_timeout_seconds: 20
+  analysis_timeout_seconds: 900
+  min_word_count: 75
+  chunk_tokens: 6000
+  chunk_overlap_tokens: 300
+  map_tier: "fast"
+  reduce_tier: "smart"
+  preview_ttl_minutes: 30
+  max_parallel_requests: 6           # Concurrent LLM/embedding calls per link analysis
+
+# Supabase memory chat (LLM via get_client; embeddings stay on Azure)
+supabase_memory_provider: "litellm"
+supabase_memory_tier: "smart"
 
 # Research agent configuration
 research_agent_tool_calling_hint: "Ensure you are using a model that supports tool calling in config.yml"

@@ -10,7 +10,7 @@ UnifiedLLMClient class correctly handles each provider and tier.
 For integration tests that use actual config values, use fixtures from conftest.py.
 """
 import pytest
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import Mock, patch
 import sys
 import os
 
@@ -470,6 +470,36 @@ class TestUnifiedLLMClient:
 
     @patch('helper_functions.llm_client.config')
     @patch('helper_functions.llm_client.OpenAI')
+    def test_get_embeddings_batches_and_preserves_order(self, mock_openai, mock_config):
+        """Batch embeddings split by batch_size and reorder by response index."""
+        from helper_functions.llm_client import UnifiedLLMClient
+
+        mock_config.litellm_base_url = "http://litellm:4000"
+        mock_config.litellm_api_key = "test-key"
+        mock_config.litellm_embedding = "nv-embedqa-test"
+        mock_config.litellm_smart_llm = "test-smart-model"
+
+        def create(model, input, extra_body):
+            # Return items out of order to prove we sort by index.
+            items = [Mock(index=i, embedding=[float(len(text))]) for i, text in enumerate(input)]
+            return Mock(data=list(reversed(items)))
+
+        mock_client = Mock()
+        mock_client.embeddings.create.side_effect = create
+        mock_openai.return_value = mock_client
+
+        client = UnifiedLLMClient(provider="litellm", model_tier="smart")
+        result = client.get_embeddings(["a", "bb", "ccc"], input_type="query", batch_size=2)
+
+        assert result == [[1.0], [2.0], [3.0]]
+        assert mock_client.embeddings.create.call_count == 2
+        first_call = mock_client.embeddings.create.call_args_list[0].kwargs
+        assert first_call["input"] == ["a", "bb"]
+        assert first_call["extra_body"] == {"input_type": "query"}
+        assert client.get_embeddings([]) == []
+
+    @patch('helper_functions.llm_client.config')
+    @patch('helper_functions.llm_client.OpenAI')
     def test_get_embedding_asymmetric(self, mock_openai, mock_config):
         """Test get embedding with asymmetric model"""
         from helper_functions.llm_client import UnifiedLLMClient
@@ -568,6 +598,48 @@ class TestUnifiedLLMClient:
         # Verify prefix was stripped
         call_args = mock_client.chat.completions.create.call_args
         assert call_args[1]['model'] == "test-smart-model"
+
+
+class TestStripPrefix:
+    """Regression: splitting on the first ':' turned 'gemma3:4b' into '4b'."""
+
+    @pytest.mark.parametrize("name, expected", [
+        ("openai:test-model", "test-model"),
+        ("OLLAMA:gemma3:4b", "gemma3:4b"),
+        ("LiteLLM:model-x", "model-x"),
+        ("gemma3:4b", "gemma3:4b"),
+        ("nomic-embed-text:latest", "nomic-embed-text:latest"),
+        ("plain-model", "plain-model"),
+        ("openai:", "openai:"),
+    ])
+    def test_only_known_provider_prefixes_are_stripped(self, name, expected):
+        from helper_functions.llm_client import UnifiedLLMClient
+
+        assert UnifiedLLMClient._strip_prefix(name) == expected
+
+    @patch('helper_functions.llm_client.config')
+    @patch('helper_functions.llm_client.OpenAI')
+    def test_ollama_tagged_models_reach_the_api_intact(self, mock_openai, mock_config):
+        from helper_functions.llm_client import UnifiedLLMClient
+
+        mock_config.ollama_base_url = "http://ollama:11434/v1"
+        mock_config.ollama_embedding = "nomic-embed-text:latest"
+        mock_config.ollama_smart_llm = "gemma3:4b"
+        mock_config.ollama_smart_fallback_models = []
+        mock_config.ollama_fallback_models = []
+        mock_client = Mock()
+        mock_client.chat.completions.create.return_value = Mock(
+            choices=[Mock(message=Mock(content="ok"))]
+        )
+        mock_client.embeddings.create.return_value = Mock(data=[Mock(embedding=[0.1], index=0)])
+        mock_openai.return_value = mock_client
+
+        client = UnifiedLLMClient(provider="ollama", model_tier="smart")
+        client.chat_completion([{"role": "user", "content": "hi"}])
+        client.get_embedding("text")
+
+        assert mock_client.chat.completions.create.call_args.kwargs["model"] == "gemma3:4b"
+        assert mock_client.embeddings.create.call_args.kwargs["model"] == "nomic-embed-text:latest"
 
 
 class TestGetClient:

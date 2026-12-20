@@ -1,7 +1,6 @@
 import os
 import sys
 import logging
-import traceback
 import asyncio
 import tempfile
 import shutil
@@ -10,16 +9,21 @@ import re
 import json
 from typing import List, Optional, Any
 from pathlib import Path
-from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request, File, UploadFile, Form, Body, HTTPException
-from fastapi.staticfiles import StaticFiles
+from fastapi import FastAPI, File, UploadFile, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
-from helper_functions.chat_stream import prepare_chat_stream
+from fastapi.responses import FileResponse, StreamingResponse
+from helper_functions.chat_stream import ChatStreamSetupError, prepare_chat_stream, retrieve_context
 from pydantic import BaseModel
 import uvicorn
 from dotenv import load_dotenv
+
+# Anchor on-disk locations to the repo so serving does not depend on the CWD.
+REPO_DIR = Path(__file__).resolve().parent
+FRONTEND_DIST_DIR = REPO_DIR / "frontend" / "dist"
+IMAGE_UPLOAD_DIR = REPO_DIR / "data" / "uploads"
+GENERATED_IMAGE_DIR = REPO_DIR / "helper_functions" / "data"
+PLAYGROUND_DIR = REPO_DIR / "playground"
 
 
 def _sanitize_upload_filename(raw_filename: str) -> str:
@@ -48,10 +52,9 @@ from helper_functions.chat_generation_with_internet import (
 from helper_functions.trip_planner import generate_trip_plan
 from helper_functions.food_planner import craving_satisfier
 from helper_functions.analyzers import analyze_article, analyze_ytvideo, analyze_media, analyze_file, clearallfiles
-from helper_functions.chat_generation import generate_chat
+from helper_functions.chat_generation import normalize_model_name, parse_model_name
 from helper_functions import gptimage_tool as tool
 from helper_functions.llm_client import get_client, list_available_models
-from helper_functions.vector_store import SimpleVectorStore
 from helper_functions.memory_palace_local import (
     save_memory,
     search_memories,
@@ -81,129 +84,98 @@ app = FastAPI(title="LLM QA Bot API")
 app.include_router(create_wiki_router())
 
 
-def configure_cors(app: FastAPI) -> None:
+# Any localhost / 127.0.0.1 origin on any port (Vite dev server, preview, etc.)
+LOCAL_DEV_ORIGIN_REGEX = r"https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?"
+
+LOCALHOST_FALLBACK_ORIGINS = [
+    "http://localhost:3000",
+    "http://localhost:5173",
+    "http://localhost:7860",
+    "http://127.0.0.1:3000",
+    "http://127.0.0.1:5173",
+    "http://127.0.0.1:7860",
+]
+
+
+def build_cors_settings() -> dict:
     """
-    Configure CORS middleware with environment-driven, secure origins.
-    
-    Reads configuration from environment variables (priority) or config.yml:
-    - ALLOWED_ORIGINS / cors.allowed_origins: Comma-separated list of allowed origins
-    - CORS_ALLOW_ORIGIN_REGEX / cors.allow_origin_regex: Regex pattern for dynamic subdomains
-    - ENVIRONMENT / cors.environment: "development" enables permissive "*", default is "production"
-    
-    In production:
-    - Rejects wildcard "*" and requires explicit origins
-    - Logs error and fails fast if no valid origins are configured
-    
-    In development:
-    - Allows wildcard "*" for convenience (logs warning)
+    Build CORSMiddleware kwargs from environment variables (priority) or config.yml:
+    - ALLOWED_ORIGINS / cors.allowed_origins: comma-separated list of allowed origins
+    - CORS_ALLOW_ORIGIN_REGEX / cors.allow_origin_regex: regex for dynamic subdomains
+    - ENVIRONMENT / cors.environment: "development" or "production" (default)
+
+    Credentials are allowed, so a wildcard origin is never used: Starlette
+    would reflect any Origin back with credentials. A configured "*" is
+    ignored in every environment. Development additionally allows any
+    localhost/127.0.0.1 origin so the Vite dev server keeps working. Production
+    uses only the configured origins, falling back to localhost when none are set.
     """
-    import re
-    
-    environment = getattr(config, "cors_environment", "production").lower().strip()
-    allowed_origins_raw = getattr(config, "cors_allowed_origins", "")
-    allow_origin_regex = getattr(config, "cors_allow_origin_regex", "")
-    
+    environment = str(getattr(config, "cors_environment", "production") or "production").lower().strip()
+    allowed_origins_raw = getattr(config, "cors_allowed_origins", "") or ""
+    allow_origin_regex = getattr(config, "cors_allow_origin_regex", "") or ""
     is_development = environment == "development"
-    
-    # Parse and validate allowed origins (comma-separated)
+
     allowed_origins: List[str] = []
-    has_explicit_wildcard = False
-    
-    if allowed_origins_raw:
-        for origin in allowed_origins_raw.split(","):
-            origin = origin.strip()
-            if origin:
-                # Validate origin format (must be a valid URL or "*")
-                if origin == "*":
-                    has_explicit_wildcard = True
-                    if is_development:
-                        logger.warning(
-                            "CORS: Wildcard '*' is enabled in DEVELOPMENT mode. "
-                            "Do NOT use this setting in production!"
-                        )
-                        allowed_origins = ["*"]
-                        break
-                    else:
-                        logger.error(
-                            "CORS: Wildcard '*' origin is NOT allowed in production. "
-                            "Please configure explicit origins via ALLOWED_ORIGINS or "
-                            "config.yml cors.allowed_origins. Skipping '*'."
-                        )
-                        continue
-                elif origin.startswith("http://") or origin.startswith("https://"):
-                    allowed_origins.append(origin)
-                else:
-                    logger.warning(f"CORS: Invalid origin '{origin}' skipped. Origins must start with http:// or https://")
-    
-    # Validate regex pattern if provided
+    for origin in str(allowed_origins_raw).split(","):
+        origin = origin.strip()
+        if not origin:
+            continue
+        if origin == "*":
+            logger.error(
+                "CORS: Wildcard '*' origin is not allowed because credentials are enabled. "
+                "List explicit origins in ALLOWED_ORIGINS or cors.allowed_origins. Skipping '*'."
+            )
+            continue
+        if origin.startswith("http://") or origin.startswith("https://"):
+            allowed_origins.append(origin.rstrip("/"))
+        else:
+            logger.warning(f"CORS: Invalid origin '{origin}' skipped. Origins must start with http:// or https://")
+
     validated_regex: Optional[str] = None
     if allow_origin_regex:
-        try:
-            re.compile(allow_origin_regex)
-            validated_regex = allow_origin_regex
-            logger.info(f"CORS: Using origin regex pattern: {allow_origin_regex}")
-        except re.error as e:
-            logger.error(f"CORS: Invalid regex pattern '{allow_origin_regex}': {e}. Ignoring regex.")
-    
-    # In development mode with no explicit origins, default to permissive wildcard "*"
-    if is_development and not allowed_origins and not validated_regex:
-        logger.warning(
-            "CORS: No origins configured in DEVELOPMENT mode. "
-            "Defaulting to wildcard '*'. Do NOT use this setting in production!"
+        if allow_origin_regex.strip() in {".*", ".+", "^.*$", "^.+$"}:
+            logger.error("CORS: Match-everything origin regex is not allowed with credentials. Ignoring it.")
+        else:
+            try:
+                re.compile(allow_origin_regex)
+                validated_regex = allow_origin_regex
+                logger.info(f"CORS: Using origin regex pattern: {allow_origin_regex}")
+            except re.error as e:
+                logger.error(f"CORS: Invalid regex pattern '{allow_origin_regex}': {e}. Ignoring regex.")
+
+    if is_development:
+        validated_regex = (
+            f"(?:{validated_regex})|(?:{LOCAL_DEV_ORIGIN_REGEX})" if validated_regex else LOCAL_DEV_ORIGIN_REGEX
         )
-        allowed_origins = ["*"]
-    
-    # Fail fast in production if no valid origins are configured
-    if not is_development and not allowed_origins and not validated_regex:
-        error_msg = (
+        logger.info("CORS: Development mode allows localhost and 127.0.0.1 origins on any port")
+    elif not allowed_origins and not validated_regex:
+        logger.error(
             "CORS: No valid origins configured for production! "
-            "Set ALLOWED_ORIGINS environment variable (comma-separated URLs) or "
-            "configure cors.allowed_origins in config.yml. "
-            "For dynamic subdomains, set CORS_ALLOW_ORIGIN_REGEX or cors.allow_origin_regex. "
-            "Example: ALLOWED_ORIGINS='https://app.example.com,https://admin.example.com' "
-            "Falling back to localhost origins for safety."
+            "Set ALLOWED_ORIGINS (comma-separated URLs) or cors.allowed_origins in config.yml. "
+            "Falling back to localhost origins."
         )
-        logger.error(error_msg)
-        # Fallback to common localhost origins for local development/testing
-        allowed_origins = [
-            "http://localhost:3000",
-            "http://localhost:5173",
-            "http://localhost:7860",
-            "http://127.0.0.1:3000",
-            "http://127.0.0.1:5173",
-            "http://127.0.0.1:7860",
-        ]
-        logger.warning(f"CORS: Using fallback localhost origins: {allowed_origins}")
-    
-    # Log the final configuration
-    if allowed_origins == ["*"]:
-        logger.info("CORS: Configured with permissive wildcard '*' (DEVELOPMENT ONLY)")
-    else:
-        logger.info(f"CORS: Configured with {len(allowed_origins)} explicit origin(s)")
-        for origin in allowed_origins[:5]:  # Log first 5
-            logger.info(f"  - {origin}")
-        if len(allowed_origins) > 5:
-            logger.info(f"  ... and {len(allowed_origins) - 5} more")
-    
-    # Configure CORS middleware
-    # Note: allow_origin_regex and allow_origins are mutually exclusive in Starlette
-    # If regex is set, it takes precedence for matching, but we still set origins for non-regex cases
+        allowed_origins = list(LOCALHOST_FALLBACK_ORIGINS)
+
+    logger.info(f"CORS: Configured with {len(allowed_origins)} explicit origin(s)")
+    for origin in allowed_origins[:5]:
+        logger.info(f"  - {origin}")
+    if len(allowed_origins) > 5:
+        logger.info(f"  ... and {len(allowed_origins) - 5} more")
+
     cors_kwargs = {
         "allow_credentials": True,
         "allow_methods": ["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"],
-        "allow_headers": ["*"],  # Allow all headers (common for APIs)
+        "allow_headers": ["*"],
+        "allow_origins": allowed_origins,
     }
-    
-    if validated_regex and not (allowed_origins == ["*"]):
-        # Use regex for dynamic subdomain matching
+    if validated_regex:
         cors_kwargs["allow_origin_regex"] = validated_regex
-        # Also include explicit origins as fallback
-        if allowed_origins:
-            cors_kwargs["allow_origins"] = allowed_origins
-    else:
-        cors_kwargs["allow_origins"] = allowed_origins
-    
-    app.add_middleware(CORSMiddleware, **cors_kwargs)
+    return cors_kwargs
+
+
+def configure_cors(app: FastAPI) -> None:
+    """Attach CORSMiddleware using build_cors_settings()."""
+    app.add_middleware(CORSMiddleware, **build_cors_settings())
 
 
 # Configure CORS with secure, environment-driven settings
@@ -216,67 +188,28 @@ class FileWrapper:
     def __init__(self, path):
         self.name = path
 
-def parse_model_name(model_name):
-    """
-    Parse model name to extract provider and tier/model
-    
-    Supports formats:
-    - "LITELLM:model_name" -> ("litellm", "smart", "model_name")
-    - "OLLAMA:model_name" -> ("ollama", "smart", "model_name")
-    - "LITELLM_FAST" -> ("litellm", "fast", None)
-    - Legacy formats for backward compatibility
-    
-    Returns:
-        Tuple of (provider, tier, model_name)
-    """
-    # New dynamic format: PROVIDER:model_name
-    if ":" in model_name:
-        parts = model_name.split(":", 1)
-        provider = parts[0].lower()
-        actual_model = parts[1]
-        return provider, "smart", actual_model
-    
-    # Legacy tier-based format
-    if model_name.startswith("LITELLM_"):
-        tier = model_name.replace("LITELLM_", "").lower()
-        return "litellm", tier, None
-    elif model_name == "LITELLM":
-        return "litellm", config.default_parse_fallback_tier, None
-    elif model_name.startswith("OLLAMA_"):
-        tier = model_name.replace("OLLAMA_", "").lower()
-        return "ollama", tier, None
-    elif model_name == "OLLAMA":
-        return "ollama", config.default_parse_fallback_tier, None
-    else:
-        # Use configured fallback provider and tier
-        return config.default_parse_fallback_provider, config.default_parse_fallback_tier, None
+def _model_or_default(model_name, default):
+    """Normalize a selector, falling back to a config default for empty values."""
+    return normalize_model_name(model_name or default) or default
 
-def set_model_context(model_name: str):
-    """Log the model context for the current request.
-    No-op after LlamaIndex removal - model context is now per-request."""
-    provider, tier, actual_model = parse_model_name(model_name)
-    logger.info(f"Set model context: provider={provider}, tier={tier}, model={actual_model}")
 
 def ask_query(question, model_name=None):
-    """Query the vector index using the specified model via direct RAG"""
-    if model_name is None:
-        model_name = config.default_chat_model_name
+    """Answer a question from the document index (non-streaming RAG).
 
-    provider, tier, actual_model = parse_model_name(model_name)
-    client = get_client(provider=provider, model_tier=tier, model_name=actual_model)
+    Retrieval embeds with the index's embedding client; the selected model
+    only generates the answer.
+    """
+    model_name = model_name or config.default_chat_model_name
+    try:
+        context = retrieve_context(question, VECTOR_FOLDER)
+    except ChatStreamSetupError as e:
+        return str(e)
 
     try:
-        if not os.path.exists(VECTOR_FOLDER) or not os.listdir(VECTOR_FOLDER):
-            return "Index not found. Please upload documents first."
-
-        # Load vector store and search for relevant chunks
-        store = SimpleVectorStore(persist_dir=VECTOR_FOLDER, embed_fn=client.get_embedding)
-        results = store.search(question, top_k=10)
-        context = "\n\n".join([r.text for r in results])
-
-        # Format prompt and call LLM directly
+        provider, tier, actual_model = parse_model_name(model_name)
+        client = get_client(provider=provider, model_tier=tier, model_name=actual_model)
         prompt = qa_template.format(context_str=context, query_str=question)
-        answer = client.chat_completion(
+        return client.chat_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=config.temperature,
             max_tokens=config.max_tokens
@@ -285,7 +218,19 @@ def ask_query(question, model_name=None):
         logger.error(f"Error querying index: {e}")
         return f"Error: {str(e)}"
 
-    return answer
+
+def _guarded_text_stream(gen, label):
+    """Yield chunks from a sync generator; on failure yield a readable error instead of ending silently."""
+    produced = False
+    try:
+        for chunk in gen:
+            produced = True
+            yield chunk
+    except Exception as e:
+        logger.error(f"Error during {label} stream: {e}")
+        prefix = "\n\n" if produced else ""
+        yield f"{prefix}Error: {e}"
+
 
 # --- Pydantic Models ---
 # Default values are loaded from config.yml via config module
@@ -310,12 +255,12 @@ class InternetChatRequest(BaseModel):
 class TripRequest(BaseModel):
     city: str
     days: str
-    model_name: str = config.default_trip_model_name
+    model_name: Optional[str] = config.default_trip_model_name
 
 class CravingRequest(BaseModel):
     city: str
     cuisine: str
-    model_name: str = config.default_cravings_model_name
+    model_name: Optional[str] = config.default_cravings_model_name
 
 class ImageGenRequest(BaseModel):
     prompt: str
@@ -380,7 +325,7 @@ async def get_models(provider: str):
         raise HTTPException(status_code=400, detail="Provider must be 'litellm' or 'ollama'")
     
     try:
-        models = list_available_models(provider.lower())
+        models = await asyncio.to_thread(list_available_models, provider.lower())
         return {"models": models}
     except Exception as e:
         logger.error(f"Error fetching models for {provider}: {e}")
@@ -388,79 +333,96 @@ async def get_models(provider: str):
 
 # Analyzers
 
+def _save_uploads_and_analyze(files: List[UploadFile], memorize: bool, model_name: str):
+    """Blocking helper: persist uploads to a temp dir and run the file analyzer."""
+    tmp_dir = tempfile.mkdtemp()
+    try:
+        file_objs = []
+        for file in files:
+            unique_filename = _sanitize_upload_filename(file.filename)
+            file_path = os.path.join(tmp_dir, unique_filename)
+            with open(file_path, "wb") as buffer:
+                shutil.copyfileobj(file.file, buffer)
+            file_objs.append(FileWrapper(file_path))
+        return analyze_file(file_objs, memorize, model_name=model_name)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 @app.post("/api/analyze/file")
 async def endpoint_analyze_file(
     files: List[UploadFile] = File(...),
     memorize: bool = Form(False),
     model_name: str = Form(config.default_analyze_model_name)
 ):
+    model_name = _model_or_default(model_name, config.default_analyze_model_name)
     async with api_lock:
-        set_model_context(model_name)
-        
-        tmp_dir = tempfile.mkdtemp()
-        file_objs = []
         try:
-            for file in files:
-                unique_filename = _sanitize_upload_filename(file.filename)
-                file_path = os.path.join(tmp_dir, unique_filename)
-                with open(file_path, "wb") as buffer:
-                    shutil.copyfileobj(file.file, buffer)
-                file_objs.append(FileWrapper(file_path))
-            
-            result = analyze_file(file_objs, memorize)
-            return result
+            return await asyncio.to_thread(_save_uploads_and_analyze, files, memorize, model_name)
         except Exception as e:
             logger.error(f"Error analyzing file: {e}")
             raise HTTPException(status_code=500, detail=str(e))
-        finally:
-            shutil.rmtree(tmp_dir)
+
+
+async def _run_url_analyzer(analyzer, req: AnalyzeUrlRequest):
+    model_name = _model_or_default(req.model_name, config.default_analyze_model_name)
+    async with api_lock:
+        try:
+            return await asyncio.to_thread(analyzer, req.url, req.memorize, model_name=model_name)
+        except Exception as e:
+            logger.error(f"Error in {analyzer.__name__}: {e}")
+            raise HTTPException(status_code=500, detail=str(e))
+
 
 @app.post("/api/analyze/youtube")
 async def endpoint_analyze_youtube(req: AnalyzeUrlRequest):
-    async with api_lock:
-        set_model_context(req.model_name)
-        return analyze_ytvideo(req.url, req.memorize)
+    return await _run_url_analyzer(analyze_ytvideo, req)
 
 @app.post("/api/analyze/article")
 async def endpoint_analyze_article(req: AnalyzeUrlRequest):
-    async with api_lock:
-        set_model_context(req.model_name)
-        return analyze_article(req.url, req.memorize)
+    return await _run_url_analyzer(analyze_article, req)
 
 @app.post("/api/analyze/media")
 async def endpoint_analyze_media(req: AnalyzeUrlRequest):
-    async with api_lock:
-        set_model_context(req.model_name)
-        return analyze_media(req.url, req.memorize)
+    return await _run_url_analyzer(analyze_media, req)
 
 @app.post("/api/docqa/reset")
 async def endpoint_reset():
-    clearallfiles()
+    async with api_lock:
+        await asyncio.to_thread(clearallfiles)
     return {"status": "Database reset"}
 
 @app.post("/api/docqa/ask")
 async def endpoint_ask(req: ChatRequest):
     async with api_lock:
-        # ask_query uses global settings, so we need lock
-        answer = ask_query(req.message, req.model_name)
+        answer = await asyncio.to_thread(ask_query, req.message, req.model_name)
         return {"answer": answer}
 
 @app.post("/api/docqa/ask_stream")
 async def endpoint_ask_stream(req: ChatRequest):
     async with api_lock:
-        # Prepare the stream inside the lock to handle retrieval and settings safely
-        # prepare_chat_stream runs the retrieval and returns a response object with .response_gen
-        response = prepare_chat_stream(
-            question=req.message,
-            model_name=req.model_name,
-            vector_folder=VECTOR_FOLDER,
-            qa_template=qa_template,
-            parse_model_name_func=parse_model_name
-        )
-        
-    # The generator response.response_gen can be iterated outside the lock 
-    # because it uses the specific LLM instance captured during setup
-    return StreamingResponse(response.response_gen, media_type="text/event-stream")
+        # Retrieval (embedding + search) blocks, so run it off the event loop.
+        try:
+            response = await asyncio.to_thread(
+                prepare_chat_stream,
+                question=req.message,
+                model_name=req.model_name,
+                vector_folder=VECTOR_FOLDER,
+                qa_template=qa_template,
+                parse_model_name_func=parse_model_name,
+            )
+        except ChatStreamSetupError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except Exception as e:
+            logger.error(f"Error preparing document stream: {e}")
+            raise HTTPException(status_code=500, detail=f"Could not start the answer: {e}")
+
+    # StreamingResponse iterates sync generators in a threadpool, so the
+    # blocking LLM stream does not stall the event loop.
+    return StreamingResponse(
+        _guarded_text_stream(response.response_gen, "document Q&A"),
+        media_type="text/event-stream",
+    )
 
 # Internet Chat
 @app.post("/api/chat/internet")
@@ -559,9 +521,9 @@ async def endpoint_chat_internet_stream(req: InternetChatRequest):
 @app.post("/api/memory_palace/save")
 async def endpoint_memory_save(req: MemorySaveRequest):
     async with api_lock:
-        set_model_context(req.model_name)
         try:
-            result = save_memory(
+            result = await asyncio.to_thread(
+                save_memory,
                 title=req.title,
                 content=req.content,
                 source_type=req.source_type,
@@ -579,9 +541,9 @@ async def endpoint_memory_search(req: MemorySearchRequest):
     # but VectorIndexRetriever might trigger embedding generation for the query.
     # So we should lock and set context.
     async with api_lock:
-        set_model_context(req.model_name)
         try:
-            results = search_memories(
+            results = await asyncio.to_thread(
+                search_memories,
                 query=req.query,
                 model_name=req.model_name,
                 top_k=req.top_k
@@ -594,26 +556,32 @@ async def endpoint_memory_search(req: MemorySearchRequest):
 @app.post("/api/memory_palace/ask_stream")
 async def endpoint_memory_ask_stream(req: MemoryChatRequest):
     async with api_lock:
-        set_model_context(req.model_name)
         try:
-            response = prepare_memory_stream(
+            response = await asyncio.to_thread(
+                prepare_memory_stream,
                 message=req.message,
                 history=req.history,
                 model_name=req.model_name,
                 top_k=req.top_k
             )
+        except ValueError as e:
+            # e.g. "Memory Palace is empty" - a user-correctable state
+            raise HTTPException(status_code=400, detail=str(e))
         except Exception as e:
             logger.error(f"Error preparing memory stream: {e}")
             raise HTTPException(status_code=500, detail=str(e))
-            
-    # Stream response outside lock
-    return StreamingResponse(response.response_gen, media_type="text/event-stream")
+
+    # Stream response outside lock (sync generator runs in a threadpool)
+    return StreamingResponse(
+        _guarded_text_stream(response.response_gen, "Memory Palace"),
+        media_type="text/event-stream",
+    )
 
 @app.post("/api/memory_palace/reset")
 async def endpoint_memory_reset(req: MemoryResetRequest):
     # Reset deletes files, doesn't need LLM context usually, but we need to know the folder path which depends on model name
     try:
-        result = reset_memory_palace(req.model_name)
+        result = await asyncio.to_thread(reset_memory_palace, req.model_name)
         return {"status": result}
     except Exception as e:
         logger.error(f"Error resetting memory palace: {e}")
@@ -636,17 +604,20 @@ class ArchiveSearchRequest(BaseModel):
 async def endpoint_archive_index(req: ArchiveIndexRequest):
     """Index a single article URL to Knowledge Archive."""
     from helper_functions.knowledge_archive_db import KnowledgeArchiveDB
-    from helper_functions.knowledge_archive_scraper import scrape_article
     from helper_functions.knowledge_archive_processor import process_article
+    from helper_functions.link_ingestion import LinkIngestionError, scrape_public_article
 
-    db = KnowledgeArchiveDB()
+    db = await asyncio.to_thread(KnowledgeArchiveDB)
 
     # Check duplicate
-    if db.url_exists(req.url):
+    if await asyncio.to_thread(db.url_exists, req.url):
         return {"status": "skipped", "reason": "URL already exists"}
 
-    # Scrape and process
-    scraped = scrape_article(req.url)
+    # Scrape through the SSRF-safe downloader (validates every redirect hop)
+    try:
+        scraped = await asyncio.to_thread(scrape_public_article, req.url)
+    except LinkIngestionError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     if scraped is None:
         raise HTTPException(status_code=400, detail="Failed to scrape URL")
 
@@ -655,8 +626,8 @@ async def endpoint_archive_index(req: ArchiveIndexRequest):
         raise HTTPException(status_code=400, detail=f"Content too short ({scraped.word_count} words < {min_word_count})")
 
     async with api_lock:
-        entry = process_article(scraped, req.url, model_tier=req.model_tier)
-        db.add_entry(entry)
+        entry = await asyncio.to_thread(process_article, scraped, req.url, model_tier=req.model_tier)
+        await asyncio.to_thread(db.add_entry, entry)
 
     return {
         "status": "success",
@@ -672,10 +643,11 @@ async def endpoint_archive_search(req: ArchiveSearchRequest):
     """Search Knowledge Archive by semantic similarity."""
     from helper_functions.knowledge_archive_db import KnowledgeArchiveDB
 
+    def _search():
+        return KnowledgeArchiveDB().find_similar(req.query, top_k=req.top_k)
+
     async with api_lock:
-        set_model_context(config.default_memory_model_name)
-        db = KnowledgeArchiveDB()
-        results = db.find_similar(req.query, top_k=req.top_k)
+        results = await asyncio.to_thread(_search)
 
     return {
         "results": [
@@ -695,8 +667,8 @@ async def endpoint_archive_search(req: ArchiveSearchRequest):
 
 
 @app.get("/api/knowledge_archive/recent/{n}")
-async def endpoint_archive_list_recent(n: int = 10):
-    """List most recently indexed articles."""
+def endpoint_archive_list_recent(n: int = 10):
+    """List most recently indexed articles (sync def: FastAPI runs it in a threadpool)."""
     from helper_functions.knowledge_archive_db import KnowledgeArchiveDB
 
     db = KnowledgeArchiveDB()
@@ -720,8 +692,8 @@ async def endpoint_archive_list_recent(n: int = 10):
 
 
 @app.get("/api/knowledge_archive/stats")
-async def endpoint_archive_stats():
-    """Get Knowledge Archive statistics."""
+def endpoint_archive_stats():
+    """Get Knowledge Archive statistics (sync def: FastAPI runs it in a threadpool)."""
     from helper_functions.knowledge_archive_db import KnowledgeArchiveDB
 
     db = KnowledgeArchiveDB()
@@ -736,147 +708,168 @@ async def endpoint_archive_stats():
 # Fun Tools
 @app.post("/api/fun/trip")
 async def endpoint_trip(req: TripRequest):
-    # generate_trip_plan takes (city, days, model_name)
-    result = generate_trip_plan(req.city, req.days, req.model_name)
-    # result is a list/tuple? In Gradio it was returning single value for output
-    # check gradio_ui_full.py: outputs=[city_output]
-    # generate_trip_plan likely returns a string.
+    model_name = _model_or_default(req.model_name, config.default_trip_model_name)
+    result = await asyncio.to_thread(generate_trip_plan, req.city, req.days, model_name)
     return {"plan": result}
 
 @app.post("/api/fun/cravings")
 async def endpoint_cravings(req: CravingRequest):
-    result = craving_satisfier(req.city, req.cuisine, req.model_name)
+    if not req.city or not req.city.strip():
+        raise HTTPException(status_code=400, detail="Please enter a city.")
+    model_name = _model_or_default(req.model_name, config.default_cravings_model_name)
+    result = await asyncio.to_thread(craving_satisfier, req.city.strip(), req.cuisine, model_name)
     return {"recommendation": result}
 
 # Image Studio
+ALLOWED_IMAGE_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.gif', '.webp'}
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    """True when resolved ``path`` is ``root`` or inside it."""
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def _resolve_upload_image(img_path: str) -> Path:
+    """Resolve an edit source and require it to be an image under the upload dir."""
+    upload_root = IMAGE_UPLOAD_DIR.resolve()
+    try:
+        candidate = Path(img_path)
+        if not candidate.is_absolute():
+            # Upload responses are repo-relative ("data/uploads/<name>")
+            candidate = REPO_DIR / candidate
+        resolved = candidate.resolve()
+    except (ValueError, OSError):
+        raise HTTPException(status_code=400, detail="Invalid image path")
+    if not _is_within(resolved, upload_root) or resolved.suffix.lower() not in ALLOWED_IMAGE_EXTENSIONS:
+        raise HTTPException(status_code=403, detail="Image must be uploaded through Image Studio first")
+    if not resolved.is_file():
+        raise HTTPException(status_code=404, detail="Image not found")
+    return resolved
+
+
+def _public_image_path(path: str) -> str:
+    """Express a generated image path relative to the repo for /api/files/."""
+    resolved = Path(path).resolve()
+    try:
+        return resolved.relative_to(REPO_DIR).as_posix()
+    except ValueError:
+        return str(path)
+
+
 @app.post("/api/image/generate")
 async def endpoint_image_generate(req: ImageGenRequest):
     final_prompt = req.enhanced_prompt if req.enhanced_prompt and req.enhanced_prompt.strip() else req.prompt
-    img_path = tool.run_generate_unified(final_prompt, size=req.size, provider=req.provider)
-    # img_path is a local path. We need to serve it.
-    # It likely saves to helper_functions/data/ or similar.
-    # We should ensure it's accessible. 
-    # Let's return the URL path relative to our static mount if possible, or serve it via a generic /api/files endpoint.
-    # For now, return the path.
-    return {"image_path": img_path}
+    try:
+        img_path = await asyncio.to_thread(tool.run_generate_unified, final_prompt, size=req.size, provider=req.provider)
+    except Exception as e:
+        logger.error(f"Image generation failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+    return {"image_path": _public_image_path(img_path)}
 
 @app.post("/api/image/edit")
 async def endpoint_image_edit(req: ImageEditRequest):
-    # Image edit requires a source image path.
-    # The frontend should upload the image first?
-    # Or if it's already generated, we pass the path.
-    # If it's a new upload, we need an upload endpoint for image studio.
-    
-    # For simplicity, let's assume the user uploads an image to edit via a separate endpoint first,
-    # or we handle upload in this request (multipart).
-    # But the request model above assumes string path.
-    
-    # Let's check how Gradio handled it: `edit_img` (Image component) -> `ui_edit_wrapper` -> `tool.run_edit_unified`.
-    # Gradio passes the file path of the uploaded image.
-    
-    # We need an endpoint to upload image for editing.
-    if not os.path.exists(req.img_path):
-        raise HTTPException(status_code=404, detail="Image not found")
-        
+    # The source image must come from /api/image/upload; arbitrary server paths are rejected.
+    source_path = _resolve_upload_image(req.img_path)
     final_prompt = req.enhanced_prompt if req.enhanced_prompt and req.enhanced_prompt.strip() else req.prompt
     try:
-        edited_path = tool.run_edit_unified(req.img_path, final_prompt, size=req.size, provider=req.provider)
-        return {"image_path": edited_path}
+        edited_path = await asyncio.to_thread(
+            tool.run_edit_unified, str(source_path), final_prompt, size=req.size, provider=req.provider
+        )
+        return {"image_path": _public_image_path(edited_path)}
     except Exception as e:
         logger.error(f"Image edit failed: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/image/upload")
 async def endpoint_image_upload(file: UploadFile = File(...)):
-    # Save uploaded image for editing
-    if not os.path.exists("data/uploads"):
-        os.makedirs("data/uploads")
-
     unique_filename = _sanitize_upload_filename(file.filename)
-    file_path = os.path.join("data/uploads", unique_filename)
-    with open(file_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
+    if Path(unique_filename).suffix.lower() not in ALLOWED_IMAGE_EXTENSIONS:
+        raise HTTPException(status_code=400, detail="Please upload a PNG, JPG, GIF, or WEBP image.")
 
-    return {"file_path": file_path}
+    def _save() -> Path:
+        IMAGE_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        file_path = IMAGE_UPLOAD_DIR / unique_filename
+        with open(file_path, "wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+        return file_path
+
+    file_path = await asyncio.to_thread(_save)
+    return {"file_path": _public_image_path(str(file_path))}
 
 @app.post("/api/image/enhance")
 async def endpoint_enhance(req: PromptEnhanceRequest):
-    res = tool.prompt_enhancer_unified(req.prompt, req.provider)
+    res = await asyncio.to_thread(tool.prompt_enhancer_unified, req.prompt, req.provider)
     return {"enhanced_prompt": res}
 
 @app.post("/api/image/surprise")
 async def endpoint_surprise(req: SurpriseRequest):
-    res = tool.generate_surprise_prompt_unified(req.provider)
+    res = await asyncio.to_thread(tool.generate_surprise_prompt_unified, req.provider)
     return {"prompt": res}
 
 @app.get("/api/files/{file_path:path}")
 async def serve_file(file_path: str):
     """
-    Serve files from allowed directories only.
-    Security: Uses path resolution and safe containment checks to prevent path traversal.
+    Serve images from allowed directories only.
+    Security: resolves the path (symlinks and ..) and requires containment.
     """
-    from pathlib import Path
-    
-    # Whitelist of allowed file extensions (case-insensitive)
-    ALLOWED_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.gif', '.webp'}
-    
-    # Allowed directories - resolved to absolute paths to handle symlinks and normalize
     allowed_dirs = [
-        Path("helper_functions/data").resolve(),
-        Path("data/uploads").resolve(),
-        Path("playground").resolve()
+        GENERATED_IMAGE_DIR.resolve(),
+        IMAGE_UPLOAD_DIR.resolve(),
+        PLAYGROUND_DIR.resolve(),
     ]
-    
-    # Resolve the requested path to absolute, handling symlinks and .. traversal
+
     try:
-        resolved_path = Path(file_path).resolve()
+        candidate = Path(file_path)
+        if not candidate.is_absolute():
+            candidate = REPO_DIR / candidate
+        resolved_path = candidate.resolve()
     except (ValueError, OSError):
-        return {"error": "Invalid file path"}
-    
-    # Check file extension against whitelist
-    if resolved_path.suffix.lower() not in ALLOWED_EXTENSIONS:
-        return {"error": "File type not allowed"}
-    
-    # Safe containment check using os.path.commonpath:
-    # This properly handles path traversal attempts like /allowed/../../../etc/passwd
-    is_allowed = False
-    for allowed_dir in allowed_dirs:
-        try:
-            # commonpath returns the longest common sub-path; if it equals allowed_dir,
-            # then resolved_path is contained within allowed_dir
-            common = Path(os.path.commonpath([allowed_dir, resolved_path]))
-            if common == allowed_dir:
-                is_allowed = True
-                break
-        except ValueError:
-            # commonpath raises ValueError if paths are on different drives (Windows)
-            continue
-    
-    if not is_allowed:
-        return {"error": "Access denied"}
-    
-    # Final check: file must exist and be a regular file (not directory/symlink to dir)
-    if not resolved_path.exists() or not resolved_path.is_file():
-        return {"error": "File not found"}
-    
+        raise HTTPException(status_code=400, detail="Invalid file path")
+
+    if resolved_path.suffix.lower() not in ALLOWED_IMAGE_EXTENSIONS:
+        raise HTTPException(status_code=403, detail="File type not allowed")
+
+    if not any(_is_within(resolved_path, allowed_dir) for allowed_dir in allowed_dirs):
+        raise HTTPException(status_code=403, detail="Access denied")
+
+    if not resolved_path.is_file():
+        raise HTTPException(status_code=404, detail="File not found")
+
     return FileResponse(str(resolved_path))
 
 
 # Serve Frontend
 @app.get("/{full_path:path}")
 async def serve_app(full_path: str):
-    if full_path.startswith("api/"):
-        return {"error": "API route not found"}
-        
-    file_path = os.path.join("frontend/dist", full_path)
-    if os.path.exists(file_path) and os.path.isfile(file_path):
-        return FileResponse(file_path)
-    
-    index_path = "frontend/dist/index.html"
-    if os.path.exists(index_path):
-        return FileResponse(index_path)
-    
-    return {"error": "Frontend not built. Run 'npm run build' in frontend directory."}
+    if full_path == "api" or full_path.startswith("api/"):
+        raise HTTPException(status_code=404, detail="API route not found")
+
+    dist_root = FRONTEND_DIST_DIR.resolve()
+    index_path = dist_root / "index.html"
+
+    if full_path:
+        try:
+            requested = (dist_root / full_path).resolve()
+        except (ValueError, OSError):
+            raise HTTPException(status_code=404, detail="Not found")
+        if not _is_within(requested, dist_root):
+            # Traversal attempt (../, absolute paths, symlinks out of dist)
+            raise HTTPException(status_code=404, detail="Not found")
+        if requested.is_file():
+            return FileResponse(str(requested))
+
+    # SPA routes fall back to index.html
+    if index_path.is_file():
+        return FileResponse(str(index_path))
+
+    raise HTTPException(
+        status_code=503,
+        detail="Frontend not built. Run 'npm run build' in frontend directory.",
+    )
 
 if __name__ == "__main__":
     print("Starting LLM QA Bot on http://0.0.0.0:7860")

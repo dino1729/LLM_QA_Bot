@@ -136,3 +136,18 @@ def test_api_rejects_path_traversal(vault: Path):
     response = isolated.get("/api/wiki/pages/concepts/..%2Fsecrets")
 
     assert response.status_code == 404
+
+
+@pytest.mark.parametrize("frontmatter", ["just a string", "- a\n- b"])
+def test_non_mapping_frontmatter_does_not_500(vault: Path, frontmatter: str):
+    (vault / "wiki" / "concepts" / "odd.md").write_text(
+        f"---\n{frontmatter}\n---\n# Odd Page\n", encoding="utf-8"
+    )
+    app = FastAPI()
+    app.include_router(create_wiki_router(lambda: vault))
+    client = TestClient(app)
+
+    response = client.get("/api/wiki/summary")
+
+    assert response.status_code == 200
+    assert response.json()["total_pages"] == 4

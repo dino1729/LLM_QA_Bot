@@ -1,29 +1,13 @@
 import os
 import re
-import requests
-import uuid
-import json
 import logging
 import time
 import signal
 from contextlib import contextmanager
-from types import SimpleNamespace
 from typing import Any
 import soundfile as sf
 import numpy as np
 from config import config
-from helper_functions.chat_generation_with_internet import internet_connected_chatbot
-
-try:
-    import sounddevice as sd
-    SOUNDDEVICE_AVAILABLE = True
-except ImportError:
-    SOUNDDEVICE_AVAILABLE = False
-
-    def _sounddevice_unavailable(*args, **kwargs):
-        raise ImportError("sounddevice package not installed")
-
-    sd = SimpleNamespace(play=_sounddevice_unavailable, wait=_sounddevice_unavailable)
 
 # Configure logging
 logger = logging.getLogger(__name__)
@@ -46,35 +30,24 @@ except ImportError:
     riva = None
     grpc = None
 
-system_prompt = config.system_prompt
-conversation = system_prompt.copy()
-
 # Get NVIDIA API key from config.yml or environment variable (config takes precedence)
 nvidia_api_key = config.nvidia_api_key if hasattr(config, 'nvidia_api_key') and config.nvidia_api_key else os.getenv('NVIDIA_NIM_API_KEY')
 
+# NVIDIA cloud Riva endpoint and Magpie TTS Multilingual function, overridable via config
+RIVA_GRPC_URI = getattr(config, "riva_grpc_uri", None) or "grpc.nvcf.nvidia.com:443"
+RIVA_TTS_FUNCTION_ID = getattr(config, "riva_tts_function_id", None) or "877104f7-e885-42b9-8de8-f6e4c6303969"
+
 # Initialize NVIDIA Riva services if available
-asr_service = None
 tts_service = None
 
 if RIVA_AVAILABLE and nvidia_api_key:
     try:
-        # ASR (Speech to Text) - Parakeet CTC 1.1B
-        asr_auth = riva.Auth(
-            uri='grpc.nvcf.nvidia.com:443',
-            use_ssl=True,
-            metadata_args=[
-                ['function-id', '1598d209-5e27-4d3c-8079-4751568b1081'],
-                ['authorization', f'Bearer {nvidia_api_key}']
-            ]
-        )
-        asr_service = riva.ASRService(asr_auth)
-        
         # TTS (Text to Speech) - Magpie TTS Multilingual
         tts_auth = riva.Auth(
-            uri='grpc.nvcf.nvidia.com:443',
+            uri=RIVA_GRPC_URI,
             use_ssl=True,
             metadata_args=[
-                ['function-id', '877104f7-e885-42b9-8de8-f6e4c6303969'],
+                ['function-id', RIVA_TTS_FUNCTION_ID],
                 ['authorization', f'Bearer {nvidia_api_key}']
             ]
         )
@@ -118,53 +91,6 @@ def time_limit(seconds):
         yield
     finally:
         signal.alarm(0)  # Disable the alarm
-
-def transcribe_audio(audio_file):
-    """
-    Transcribe audio file using NVIDIA Riva Parakeet CTC 1.1B ASR model.
-    Returns transcribed text and detected language.
-    """
-    if not RIVA_AVAILABLE or asr_service is None:
-        print("ERROR: NVIDIA Riva ASR service not available")
-        return "Transcription service unavailable. Please check NVIDIA API key.", "en-US"
-    
-    try:
-        print("🎤 Transcribing audio with NVIDIA Parakeet...")
-        
-        # Configure ASR with sample rate of 16kHz (standard for speech recognition)
-        config_asr = riva.RecognitionConfig(
-            encoding=riva.AudioEncoding.LINEAR_PCM,
-            sample_rate_hertz=16000,
-            language_code='en-US',
-            max_alternatives=1,
-            enable_automatic_punctuation=True,
-            audio_channel_count=1
-        )
-        
-        # Read audio file
-        with open(audio_file, 'rb') as audio:
-            audio_data = audio.read()
-        
-        # Perform offline recognition
-        response = asr_service.offline_recognize(audio_data, config_asr)
-        
-        if response.results and len(response.results) > 0:
-            transcribed_text = response.results[0].alternatives[0].transcript
-            
-            # NVIDIA Riva primarily supports English, but we return en-US for compatibility
-            detected_language = "en-US"
-            
-            print(f"✓ Transcription: {transcribed_text}")
-            print(f"✓ Detected language: {detected_language}")
-            
-            return transcribed_text, detected_language
-        else:
-            print("WARNING: No transcription results from ASR")
-            return "No speech detected.", "en-US"
-            
-    except Exception as e:
-        print(f"ERROR in transcribe_audio: {e}")
-        return "Transcription failed.", "en-US"
 
 def chunk_text_for_tts(text, max_sentence_length=MAX_CHARS_PER_SENTENCE, max_chunk_length=MAX_CHARS_PER_REQUEST):
     """
@@ -288,100 +214,6 @@ def _break_long_sentence(sentence, max_length):
     logger.debug(f"Broke long sentence ({len(sentence)} chars) into {len(parts)} parts")
     return parts
 
-
-def text_to_speech(text, output_path, language, model_name=None, speed=1.0):
-    """
-    Convert text to speech using NVIDIA Riva Magpie TTS model.
-    Voice configured via config.yml riva_tts_voice_name key.
-    """
-    if not RIVA_AVAILABLE or tts_service is None:
-        print("ERROR: NVIDIA Riva TTS service not available")
-        return False
-    
-    try:
-        print("🔊 Synthesizing speech with NVIDIA Magpie...")
-        
-        # Get voice from config (None = use service default)
-        voice_name = get_riva_voice_name()
-        
-        # Determine language code - NVIDIA Riva Magpie supports multilingual
-        language_code = "en-US"
-        if language == "te-IN":
-            language_code = "en-US"  # Fallback to English for Telugu
-        elif language == "hi-IN":
-            language_code = "hi-IN"  # Hindi is supported
-        elif language.startswith("en"):
-            language_code = "en-US"
-        
-        # Apply SSML for speed control if needed
-        final_text = text
-        if speed != 1.0:
-            rate_pct = int(speed * 100)
-            final_text = f'<speak><prosody rate="{rate_pct}%">{text}</prosody></speak>'
-
-        # Create TTS request (only include voice_name if specified)
-        req = {
-            "text": final_text,
-            "language_code": language_code,
-            "encoding": riva.AudioEncoding.LINEAR_PCM,
-            "sample_rate_hz": 16000,
-        }
-        if voice_name:
-            req["voice_name"] = voice_name
-        
-        # Retry logic for TTS synthesis with timeout
-        max_retries = 3
-        retry_delay = 2
-        
-        for attempt in range(max_retries):
-            try:
-                # Synthesize speech with timeout (30 seconds)
-                with time_limit(30):
-                    response = tts_service.synthesize(**req)
-                
-                # Convert raw PCM audio bytes to numpy array and save as proper WAV file
-                audio_data = np.frombuffer(response.audio, dtype=np.int16)
-                sf.write(output_path, audio_data, 16000, 'PCM_16')
-                
-                print(f"✓ Speech synthesized and saved to {output_path}")
-                
-                # Play the audio when the local playback dependency is installed.
-                if SOUNDDEVICE_AVAILABLE:
-                    data, samplerate = sf.read(output_path)
-                    sd.play(data, samplerate)
-                    sd.wait()
-                else:
-                    logger.warning("sounddevice not installed - skipping local audio playback")
-                
-                return True
-                
-            except TimeoutException:
-                print(f"⚠️ TTS timeout, attempt {attempt+1}/{max_retries}")
-                if attempt < max_retries - 1:
-                    time.sleep(retry_delay)
-                else:
-                    print(f"ERROR: TTS synthesis timed out after {max_retries} attempts")
-                    return False
-            except grpc.RpcError as e:
-                print(f"⚠️ gRPC error, attempt {attempt+1}/{max_retries}: {e.code()}")
-                if attempt < max_retries - 1:
-                    time.sleep(retry_delay)
-                else:
-                    print(f"ERROR: TTS synthesis failed after {max_retries} attempts")
-                    return False
-            except Exception as e:
-                print(f"⚠️ Error in TTS, attempt {attempt+1}/{max_retries}: {e}")
-                if attempt < max_retries - 1:
-                    time.sleep(retry_delay)
-                else:
-                    print(f"ERROR in text_to_speech: {e}")
-                    return False
-        
-        return False
-        
-    except Exception as e:
-        print(f"ERROR in text_to_speech: {e}")
-        return False
 
 def text_to_speech_nospeak(text, output_path, language="en-US", model_name=None, speed=1.0):
     """
@@ -529,91 +361,6 @@ def text_to_speech_nospeak(text, output_path, language="en-US", model_name=None,
         print(f"ERROR in text_to_speech_nospeak: {e}")
         return False
 
-def local_text_to_speech(text, output_path, model_name):
-    
-    url = config.local_tts_url
-    payload = json.dumps({
-      "speaker_name": model_name,
-      "input_text": text,
-      "emotion": "Angry",
-      "speed": 1.5
-    })
-    headers = {
-      'Content-Type': 'application/json'
-    }
-    response = requests.request("POST", url, headers=headers, data=payload)
-    if response.status_code == 200:
-        audio_content = response.content
-        # Save the audio to a file
-        with open(output_path, "wb") as audio_file:
-            audio_file.write(audio_content)
-        print("Speech synthesized and saved to MP3 file.")
-        # Load the audio file and play it
-        data, samplerate = sf.read(output_path)
-        sd.play(data, samplerate)
-        sd.wait()
-    else:
-        print("Error:", response.text)
-
-def translate_text(text, target_language):
-    """
-    Translation placeholder - for now returns original text.
-    NVIDIA Riva Magpie TTS supports multilingual synthesis, so translation
-    can be handled by the TTS model itself in many cases.
-    
-    For full translation support, consider integrating an LLM-based translation
-    or a dedicated translation API.
-    """
-    # For now, return original text as NVIDIA Magpie can handle multiple languages
-    # TODO: Implement LLM-based translation if needed
-    print(f"Note: Translation requested for {target_language}, returning original text")
-    return text
-
-def transcribe_audio_to_text(audio_path):
-    """
-    Transcribes audio to text using NVIDIA Riva Parakeet ASR.
-    Supports multiple languages with automatic detection.
-    """
-    # Initialize variables with default values
-    english_text = "Transcription failed! As a voice assistant, inform the user that transcription failed. It may probably be due to the audio device not picking up any sound."
-    detected_audio_language = "en-US"
-    try:
-        english_text, detected_audio_language = transcribe_audio(audio_path)
-        print("You: {}; Language {}".format(english_text, detected_audio_language))
-        new_message = {"role": "user", "content": english_text}
-        conversation.append(new_message)
-    except Exception as e:
-        print("Transcription error:", str(e))
-        pass
-    return english_text, detected_audio_language
-
-def generate_response(english_text, conversation, model_name, max_tokens, temperature):
-    """
-    Generates a response using the selected model.
-    
-    Returns:
-        str: The assistant's reply, or an error message if generation fails.
-    """
-    assistant_reply = None  # Initialize to avoid UnboundLocalError in error scenarios
-    try:
-        assistant_reply = internet_connected_chatbot(english_text, conversation, model_name, max_tokens, temperature)
-        print("{} Bot: {}".format(model_name, assistant_reply))
-    except Exception as e:
-        print("Model error:", str(e))
-        assistant_reply = "Sorry, I encountered an error generating a response."
-    return assistant_reply
-
-def translate_and_speak(assistant_reply, detected_audio_language, tts_output_path, model_name):
-    """
-    Translates the assistant's reply and converts it to speech.
-    """
-    try:
-        translated_message = translate_text(assistant_reply, detected_audio_language)
-        text_to_speech(translated_message, tts_output_path, detected_audio_language, model_name)
-    except Exception as e:
-        print("Translation error:", str(e))
-        text_to_speech("Sorry, I couldn't answer that.", tts_output_path, "en-US", model_name)
-
 def assemble_podcast_audio(
     turns_audio: list[np.ndarray], 
     sample_rate: int, 
@@ -625,7 +372,6 @@ def assemble_podcast_audio(
     """
     import pyloudnorm as pyln
     from scipy.io import wavfile
-    import io
 
     if not turns_audio:
         return np.zeros(0, dtype=np.float32)

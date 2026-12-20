@@ -24,15 +24,14 @@ Performance Optimizations:
 import asyncio
 import aiohttp
 import logging
-from datetime import datetime, timedelta
-from typing import Dict, List, Optional, Tuple, Set
+from datetime import datetime
+from typing import Dict, List, Optional, Set
 from config import config
 from helper_functions.llm_client import get_client
 from helper_functions.debug_logger import log_debug_data
 from helper_functions.perplexity_search import (
     extract_web_content,
     extract_web_content_async,
-    search_with_perplexity,
     search_with_perplexity_async,
 )
 
@@ -322,20 +321,23 @@ def scrape_aggregator_headlines(aggregator: str = "tldr") -> List[Dict[str, str]
             if content:
                 lines = content.split('\n')
                 # Look for recent date headlines (e.g., "Dec 08 not much happened today")
-                # and extract the detailed summaries that follow
+                # and extract the detailed summaries that follow. Derive the
+                # markers from the current date instead of a hardcoded month/year.
+                now = datetime.now()
+                year_marker = str(now.year)
+                month_full = now.strftime('%B')
+                month_abbr = now.strftime('%b')
                 in_recent_section = False
                 for i, line in enumerate(lines):
-                    # Check if we're in a recent date section (December 2025)
-                    if '2025' in line or 'December' in line:
+                    # Check if we're in a recent date section (current month/year)
+                    if year_marker in line or month_full in line:
                         in_recent_section = True
-                    
+
                     # Look for headlines with date patterns or "Show details"
                     if in_recent_section and len(headlines) < 2:
                         # Pattern: "Dec 08 not much happened today Show details"
-                        if line.startswith(('Dec', '* Dec')) or 'Show details' in line:
+                        if line.startswith((month_abbr, f'* {month_abbr}')) or 'Show details' in line:
                             # The actual content is usually in the next lines after model names
-                            title_line = line.replace('Show details', '').replace('* ', '').strip()
-                            
                             # Look ahead for the actual content summary
                             if i + 1 < len(lines):
                                 # Skip the model tags line and get the summary
@@ -414,73 +416,6 @@ Keywords:"""
         return []
 
 
-def search_fresh_sources(query: str, limit: int = 5, timeout: int = 120) -> List[Dict[str, str]]:
-    """
-    Search fresh news sources via LiteLLM Perplexity search.
-    
-    Args:
-        query: Search query
-        limit: Maximum number of results
-        timeout: Request timeout in seconds (default: 120)
-    
-    Returns:
-        List of search results with {title, url, description, date}
-    """
-    try:
-        today_date = datetime.now().strftime('%B %d, %Y')  # e.g., "December 9, 2025"
-        search_results = search_with_perplexity(
-            f"{query} {today_date} latest breaking news today",
-            max_results=limit,
-            timeout=timeout,
-        )
-
-        log_debug_data("search", {
-            "query": query,
-            "status": "success",
-            "results_found": len(search_results),
-        })
-
-        results = []
-        logger.info(f"Perplexity returned {len(search_results)} search results")
-
-        for item in search_results[:limit]:
-            url = item.get('url', '')
-            if not url:
-                continue
-
-            logger.info(f"Scraping search result: {url[:60]}...")
-            markdown_content = extract_page_content(url, max_age=0, timeout=30) or item.get("snippet", "")
-
-            today_markers = [
-                datetime.now().strftime('%B %d'),
-                datetime.now().strftime('%b %d'),
-                datetime.now().strftime('%d %B'),
-                'today', 'breaking', 'just now', 'hours ago', 'latest'
-            ]
-            yesterday = (datetime.now() - timedelta(days=1)).strftime('%B %d')
-            today_markers.append(yesterday)
-
-            content_preview = markdown_content[:500].lower()
-            is_fresh = any(marker.lower() in content_preview for marker in today_markers)
-
-            results.append({
-                'title': item.get('title', 'Untitled'),
-                'url': url,
-                'description': item.get('snippet', '')[:300],
-                'markdown': markdown_content[:1500] if markdown_content else '',
-                'date': item.get('date') or datetime.now().strftime('%Y-%m-%d'),
-                'source': extract_source_name(url),
-                'freshness_validated': is_fresh
-            })
-
-        logger.info(f"Successfully processed {len(results)} sources from Perplexity for: {query}")
-        return results
-            
-    except Exception as e:
-        logger.error(f"Error searching Perplexity: {str(e)}")
-        raise
-
-
 async def search_fresh_sources_async(
     session: aiohttp.ClientSession,
     query: str,
@@ -547,19 +482,6 @@ async def search_fresh_sources_async(
 
             markdown_content = scraped_content.get(url, '') or item.get('snippet', '')
 
-            is_fresh = False
-            if markdown_content:
-                today_markers = [
-                    datetime.now().strftime('%B %d'),
-                    datetime.now().strftime('%b %d'),
-                    datetime.now().strftime('%d %B'),
-                    'today', 'breaking', 'just now', 'hours ago', 'latest'
-                ]
-                yesterday = (datetime.now() - timedelta(days=1)).strftime('%B %d')
-                today_markers.append(yesterday)
-                content_preview = markdown_content[:500].lower()
-                is_fresh = any(marker.lower() in content_preview for marker in today_markers)
-
             results.append({
                 'title': item.get('title', 'Untitled'),
                 'url': url,
@@ -567,7 +489,6 @@ async def search_fresh_sources_async(
                 'markdown': markdown_content[:1500] if markdown_content else '',
                 'date': item.get('date') or datetime.now().strftime('%Y-%m-%d'),
                 'source': extract_source_name(url),
-                'freshness_validated': is_fresh
             })
 
         logger.info(f"Async search complete: {len(results)} sources from '{query}'")
@@ -597,9 +518,8 @@ async def gather_daily_news_async(
     category: str,
     max_sources: int = 5,
     aggregator_limit: int = 1,
-    freshness_hours: int = 24,
     provider: str = "litellm"
-) -> str:
+) -> Optional[str]:
     """
     Async orchestrator: Gather fresh daily news for a category using parallel scraping.
     
@@ -619,11 +539,11 @@ async def gather_daily_news_async(
         category: "technology", "financial", or "india"
         max_sources: Maximum total sources to gather
         aggregator_limit: Max headlines to take from aggregators (1-2)
-        freshness_hours: How recent news should be (24 = last day)
         provider: LLM provider for synthesis
     
     Returns:
-        Comprehensive news summary as markdown string
+        Comprehensive news summary as markdown string, or None when no sources
+        could be gathered (callers should fall back to cached/basic content).
     """
     import random
     import time
@@ -727,8 +647,8 @@ async def gather_daily_news_async(
     logger.info(f"Scraped URLs tracked: {len(scraped_urls)} (prevented redundant scraping)")
     
     if not all_sources:
-        logger.error("No sources found! Returning error message.")
-        return f"Unable to gather news for {category}. Please check your internet connection or try again later."
+        logger.error("No sources found for %s; returning None so the caller can fall back", category)
+        return None
     
     # Step 4: Synthesize news summary using LLM (sync - LLM calls are already optimized)
     logger.info("Step 4: Synthesizing news summary with LLM...")
@@ -740,9 +660,8 @@ def gather_daily_news(
     category: str,
     max_sources: int = 5,
     aggregator_limit: int = 1,
-    freshness_hours: int = 24,
     provider: str = "litellm"
-) -> str:
+) -> Optional[str]:
     """
     Sync wrapper: Gather fresh daily news for a category.
     
@@ -759,23 +678,27 @@ def gather_daily_news(
         category: "technology", "financial", or "india"
         max_sources: Maximum total sources to gather
         aggregator_limit: Max headlines to take from aggregators (1-2)
-        freshness_hours: How recent news should be (24 = last day)
         provider: LLM provider for synthesis
     
     Returns:
-        Comprehensive news summary as markdown string
+        Comprehensive news summary as markdown string, or None when gathering
+        failed (no sources, network error). Never returns error text, so it is
+        safe to cache and to feed into prompts.
     """
     # Use asyncio.run() to execute the async version
     # This handles event loop creation and cleanup automatically
-    return asyncio.run(
-        gather_daily_news_async(
-            category=category,
-            max_sources=max_sources,
-            aggregator_limit=aggregator_limit,
-            freshness_hours=freshness_hours,
-            provider=provider
+    try:
+        return asyncio.run(
+            gather_daily_news_async(
+                category=category,
+                max_sources=max_sources,
+                aggregator_limit=aggregator_limit,
+                provider=provider
+            )
         )
-    )
+    except Exception as e:
+        logger.error("News gathering failed for %s: %s", category, e)
+        return None
 
 
 def deduplicate_sources(sources: List[Dict]) -> List[Dict]:
@@ -1092,7 +1015,6 @@ if __name__ == "__main__":
         category="technology",
         max_sources=5,
         aggregator_limit=1,
-        freshness_hours=24,
         provider="litellm"
     )
     

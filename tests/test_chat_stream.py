@@ -4,7 +4,7 @@ Tests for preparing chat streaming with SimpleVectorStore and UnifiedLLMClient
 """
 import os
 import pytest
-from unittest.mock import Mock, MagicMock, patch, call
+from unittest.mock import Mock, patch
 
 
 @pytest.fixture(autouse=True)
@@ -80,7 +80,7 @@ class TestPrepareChatStream:
         )
 
         # Assertions
-        mock_get_client.assert_called_once_with(
+        mock_get_client.assert_any_call(
             provider="litellm", model_tier="smart", model_name="test-litellm-model"
         )
         mock_vector_store_cls.assert_called_once_with(
@@ -120,7 +120,7 @@ class TestPrepareChatStream:
         )
 
         # Assertions
-        mock_get_client.assert_called_once_with(
+        mock_get_client.assert_any_call(
             provider="ollama", model_tier="smart", model_name="test-ollama-model"
         )
         assert hasattr(response, 'response_gen')
@@ -305,7 +305,86 @@ class TestPrepareChatStream:
         )
 
         # get_client should be called for all providers now
-        mock_get_client.assert_called_once_with(
+        mock_get_client.assert_any_call(
             provider="gemini", model_tier="smart", model_name="test-gemini-model"
         )
         assert hasattr(response, 'response_gen')
+
+
+class TestEmbeddingConsistency:
+    """Regression: queries must embed with the client that built the index."""
+
+    @pytest.fixture
+    def vector_folder(self, tmp_path):
+        folder = tmp_path / "vector"
+        folder.mkdir()
+        (folder / "vector_store.json").write_text("{}")
+        return str(folder)
+
+    @patch('helper_functions.chat_stream.SimpleVectorStore')
+    @patch('helper_functions.chat_stream.get_client')
+    def test_query_embeds_with_analyzers_client_and_chats_with_selected(
+        self, mock_get_client, mock_store_cls, vector_folder, monkeypatch
+    ):
+        from helper_functions import chat_stream
+
+        monkeypatch.setattr(chat_stream.config, "default_analyzers_provider", "litellm", raising=False)
+        monkeypatch.setattr(chat_stream.config, "default_analyzers_tier", "fast", raising=False)
+        embed_client = Mock(name="embed_client")
+        chat_client = Mock(name="chat_client")
+        chat_client.stream_chat_completion.return_value = iter(["ok"])
+
+        def fake_get_client(provider, model_tier, model_name=None):
+            return chat_client if model_name else embed_client
+
+        mock_get_client.side_effect = fake_get_client
+        mock_store = Mock()
+        mock_store.search.return_value = [Mock(text="ctx")]
+        mock_store_cls.return_value = mock_store
+
+        chat_stream.prepare_chat_stream(
+            question="Q",
+            model_name="OLLAMA:test-ollama-model",
+            vector_folder=vector_folder,
+            qa_template="{context_str} {query_str}",
+            parse_model_name_func=lambda name: ("ollama", "smart", "test-ollama-model"),
+        )
+
+        mock_get_client.assert_any_call(provider="litellm", model_tier="fast")
+        mock_store_cls.assert_called_once_with(persist_dir=vector_folder, embed_fn=embed_client.get_embedding)
+        chat_client.stream_chat_completion.assert_called_once()
+        embed_client.stream_chat_completion.assert_not_called()
+
+    def test_dimension_mismatch_becomes_readable_setup_error(self, vector_folder):
+        """A real store with 3-dim vectors queried with a 2-dim embedding must not leak a numpy error"""
+        import json
+        from helper_functions import chat_stream
+
+        with open(os.path.join(vector_folder, "vector_store.json"), "w") as f:
+            json.dump({"d1": {"text": "t", "metadata": {}, "embedding": [0.1, 0.2, 0.3]}}, f)
+
+        embed_client = Mock()
+        embed_client.get_embedding.return_value = [0.1, 0.2]
+        with patch('helper_functions.chat_stream.get_client', return_value=embed_client):
+            with pytest.raises(chat_stream.ChatStreamSetupError) as excinfo:
+                chat_stream.prepare_chat_stream(
+                    question="Q",
+                    model_name="LITELLM_SMART",
+                    vector_folder=vector_folder,
+                    qa_template="{context_str} {query_str}",
+                    parse_model_name_func=lambda name: ("litellm", "smart", None),
+                )
+        assert "different embedding model" in str(excinfo.value)
+
+    def test_missing_index_raises_setup_error(self, tmp_path):
+        from helper_functions import chat_stream
+
+        with patch('helper_functions.chat_stream.get_client'):
+            with pytest.raises(chat_stream.ChatStreamSetupError):
+                chat_stream.prepare_chat_stream(
+                    question="Q",
+                    model_name="LITELLM_SMART",
+                    vector_folder=str(tmp_path / "missing"),
+                    qa_template="{context_str} {query_str}",
+                    parse_model_name_func=lambda name: ("litellm", "smart", None),
+                )

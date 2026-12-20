@@ -12,16 +12,6 @@ class TestGetWeatherData:
         assert "disabled" in result.lower()
 
 
-class TestTextExtractor:
-    @patch("helper_functions.chat_generation_with_internet.extract_page_content")
-    def test_text_extractor_direct(self, mock_extract):
-        mock_extract.return_value = "Direct extracted text"
-
-        result = chat_generation_with_internet.text_extractor("https://example.com")
-
-        assert result == "Direct extracted text"
-
-
 class TestResearchHelpers:
     @patch("helper_functions.chat_generation_with_internet.search_web_sources")
     def test_get_quick_web_sources_uses_short_timeout(self, mock_search):
@@ -73,6 +63,23 @@ class TestSearchDecision:
 
     def test_creative_prompt_skips_web_search(self):
         assert not chat_generation_with_internet.query_requires_web_search("write a short poem about rain")
+
+    def test_keyword_inside_other_word_does_not_trigger_search(self, monkeypatch):
+        pattern = chat_generation_with_internet._build_search_trigger_pattern(["top", "best"])
+        monkeypatch.setattr(chat_generation_with_internet, "_SEARCH_TRIGGER_PATTERN", pattern)
+
+        assert not chat_generation_with_internet.query_requires_web_search("please stop that")
+        assert not chat_generation_with_internet.query_requires_web_search("my laptop fan is loud")
+        assert chat_generation_with_internet.query_requires_web_search("top phones this year")
+        assert chat_generation_with_internet.query_requires_web_search("the best laptops")
+
+    def test_no_search_starters_win_over_keywords(self, monkeypatch):
+        pattern = chat_generation_with_internet._build_search_trigger_pattern(["latest", "news"])
+        monkeypatch.setattr(chat_generation_with_internet, "_SEARCH_TRIGGER_PATTERN", pattern)
+
+        assert not chat_generation_with_internet.query_requires_web_search(
+            "write a poem about the latest news cycle"
+        )
 
 
 class TestParseDynamicModelName:
@@ -235,13 +242,3 @@ class TestInternetConnectedChatbot:
         assert result == "Comprehensive answer"
         mock_web.assert_called()
 
-
-class TestResearchWeb:
-    @patch("helper_functions.chat_generation_with_internet.conduct_web_research")
-    def test_research_web(self, mock_conduct):
-        mock_conduct.return_value = "Research report"
-
-        result = chat_generation_with_internet.research_web("AI advancements", provider="litellm")
-
-        assert result == "Research report"
-        mock_conduct.assert_called_once()

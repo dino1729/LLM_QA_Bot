@@ -4,7 +4,6 @@ Supports multiple LLM providers: LiteLLM, Ollama, Gemini aliases via LiteLLM, an
 """
 import logging
 
-from openai import OpenAI
 from config import config
 from helper_functions.llm_client import get_client
 
@@ -22,6 +21,75 @@ groq_llama_model_name = config.groq_llama_model_name
 groq_qwen_model_name = config.groq_qwen_model_name
 
 logger = logging.getLogger(__name__)
+
+
+# Selector tokens generate_chat understands without a provider prefix.
+LEGACY_MODEL_TOKENS = frozenset({
+    "LITELLM",
+    "LITELLM_FAST",
+    "LITELLM_SMART",
+    "LITELLM_STRATEGIC",
+    "OLLAMA",
+    "OLLAMA_FAST",
+    "OLLAMA_SMART",
+    "OLLAMA_STRATEGIC",
+    "GEMINI",
+    "GEMINI_THINKING",
+    "GROQ",
+    "GROQ_LLAMA",
+    "GROQ_MIXTRAL",
+})
+
+
+def normalize_model_name(model_name, default_provider="litellm"):
+    """Turn a bare model name (e.g. "claude-haiku-4-5") into "LITELLM:<name>".
+
+    Prefixed names and legacy selector tokens pass through unchanged so callers
+    can feed config defaults or UI selections straight into generate_chat.
+    """
+    if not model_name or not str(model_name).strip():
+        return None
+    model_name = str(model_name).strip()
+    upper = model_name.upper()
+    if upper.startswith("LITELLM:"):
+        return f"LITELLM:{model_name.split(':', 1)[1]}"
+    if upper.startswith("OLLAMA:"):
+        return f"OLLAMA:{model_name.split(':', 1)[1]}"
+    if upper in LEGACY_MODEL_TOKENS:
+        return upper
+    prefix = "OLLAMA" if str(default_provider).lower() == "ollama" else "LITELLM"
+    return f"{prefix}:{model_name}"
+
+
+def parse_model_name(model_name):
+    """Split a model selector into ``(provider, tier, model_name)`` for get_client.
+
+    Supported formats:
+    - "LITELLM:model" / "OLLAMA:model" -> (provider, "smart", "model")
+    - "LITELLM_FAST" / "OLLAMA_STRATEGIC" -> (provider, tier, None)
+    - "LITELLM" / "OLLAMA" -> (provider, configured fallback tier, None)
+    - other legacy tokens (GEMINI, GROQ, ...) -> configured fallback provider/tier
+    - a bare model name ("claude-haiku-4-5") -> fallback provider with that model
+    """
+    fallback_provider = getattr(config, "default_parse_fallback_provider", None) or "litellm"
+    fallback_tier = getattr(config, "default_parse_fallback_tier", None) or "fast"
+    if not model_name or not str(model_name).strip():
+        return fallback_provider, fallback_tier, None
+
+    model_name = str(model_name).strip()
+    if ":" in model_name:
+        provider, actual_model = model_name.split(":", 1)
+        return provider.lower(), "smart", actual_model
+
+    upper = model_name.upper()
+    for provider in ("LITELLM", "OLLAMA"):
+        if upper == provider:
+            return provider.lower(), fallback_tier, None
+        if upper.startswith(f"{provider}_"):
+            return provider.lower(), upper[len(provider) + 1:].lower(), None
+    if upper in LEGACY_MODEL_TOKENS:
+        return fallback_provider, fallback_tier, None
+    return fallback_provider, fallback_tier, model_name
 
 
 def _extract_message_content(message):
@@ -70,41 +138,18 @@ def generate_chat(model_name, conversation, temperature, max_tokens):
         Generated text response
     """
     
-    # Check if this is a dynamic model name with provider prefix (e.g., "LITELLM:deepseek-v3.1" or "OLLAMA:granite4:3b")
-    if model_name.startswith("LITELLM:"):
-        # Extract the actual model name after the prefix
-        actual_model = model_name.split("LITELLM:", 1)[1]
-        # Use LiteLLM with the specific model
-        client = OpenAI(
-            base_url=config.litellm_base_url,
-            api_key=config.litellm_api_key
-        )
-        response = client.chat.completions.create(
-            model=actual_model,
-            messages=conversation,
-            temperature=temperature,
-            max_tokens=max_tokens
-        )
-        return _extract_message_content(response.choices[0].message)
-    
-    elif model_name.startswith("OLLAMA:"):
-        # Extract the actual model name after the prefix
-        actual_model = model_name.split("OLLAMA:", 1)[1]
-        # Use Ollama with the specific model
-        client = OpenAI(
-            base_url=config.ollama_base_url,
-            api_key="ollama"  # Ollama doesn't need a real API key
-        )
-        response = client.chat.completions.create(
-            model=actual_model,
-            messages=conversation,
-            temperature=temperature,
-            max_tokens=max_tokens
-        )
-        return _extract_message_content(response.choices[0].message)
+    # Dynamic model names with a provider prefix (e.g. "LITELLM:deepseek-v3.1"
+    # or "OLLAMA:granite4:3b") route through the unified client so provider
+    # quirks (reasoning_content, <think> blocks, fallbacks) are handled once.
+    for prefix, provider in (("LITELLM:", "litellm"), ("OLLAMA:", "ollama")):
+        if model_name.startswith(prefix):
+            actual_model = model_name.split(prefix, 1)[1]
+            client = get_client(provider=provider, model_name=actual_model)
+            response = client.chat_completion(conversation, temperature, max_tokens)
+            return response.strip() if isinstance(response, str) else ""
 
     # LiteLLM models (predefined tiers)
-    elif model_name == "LITELLM_FAST":
+    if model_name == "LITELLM_FAST":
         client = get_client(provider="litellm", model_tier="fast")
         return client.chat_completion(conversation, temperature, max_tokens)
 

@@ -100,12 +100,6 @@ def main():
     print(f"Initializing Chatterbox TTS ({tts_model_type} model on {tts_device})...")
     tts = get_chatterbox_tts(model_type=tts_model_type, device=tts_device)
 
-    # Get GPU info
-    gpu_info = tts.get_gpu_memory_info()
-    if gpu_info:
-        print(f"GPU: {gpu_info['allocated_gb']:.2f} GB allocated / {gpu_info['total_gb']:.2f} GB total")
-    print()
-
     # Show how text will be split for synthesis
     chunks = split_text_for_chatterbox(generated_text, max_chars=300)
     print(f"Text will be split into {len(chunks)} segment(s):")
@@ -117,11 +111,8 @@ def main():
     print(f"Synthesizing speech with {persona_name} voice...")
     output_file = f"test_output_{persona_name}.wav"
 
-    success = tts.synthesize_to_file(
-        generated_text,
-        output_file,
-        audio_prompt_path=voice_file
-    )
+    audio = tts.synthesize(generated_text, audio_prompt_path=voice_file)
+    success = audio is not None and len(audio) > 0 and tts.save_audio(audio, output_file)
 
     if success:
         print(f"\n{'=' * 70}")

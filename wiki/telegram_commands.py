@@ -8,7 +8,6 @@ These handlers are registered by memory_palace_bot.py's build_application().
 """
 import asyncio
 import logging
-import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
@@ -26,12 +25,13 @@ async def wiki_command(update: "Update", context: "ContextTypes.DEFAULT_TYPE") -
     Uses simple text matching against page titles and tags.
     No embeddings needed - fast file-based search.
     """
-    if not update.message or not update.message.text:
+    message = update.effective_message
+    if message is None or not message.text:
         return
 
-    parts = update.message.text.split(maxsplit=1)
+    parts = message.text.split(maxsplit=1)
     if len(parts) < 2:
-        await update.message.reply_text(
+        await message.reply_text(
             "Usage: /wiki <search query>\n\n"
             "Example: /wiki compound interest"
         )
@@ -43,11 +43,11 @@ async def wiki_command(update: "Update", context: "ContextTypes.DEFAULT_TYPE") -
         results = await asyncio.to_thread(_search_wiki_pages, query)
     except Exception as e:
         logger.exception("Wiki search failed")
-        await update.message.reply_text(f"Wiki search failed: {e}")
+        await message.reply_text(f"Wiki search failed: {e}")
         return
 
     if not results:
-        await update.message.reply_text(
+        await message.reply_text(
             f"No wiki pages found matching '{query}'.\n"
             "The wiki may not have been populated yet."
         )
@@ -62,46 +62,62 @@ async def wiki_command(update: "Update", context: "ContextTypes.DEFAULT_TYPE") -
             f"Sources: {source_count}"
         )
 
-    await update.message.reply_text("\n".join(response_parts))
+    await message.reply_text("\n".join(response_parts))
 
 
 async def lint_command(update: "Update", context: "ContextTypes.DEFAULT_TYPE") -> None:
     """
     /lint - Trigger wiki health check and return summary.
     """
-    await update.message.reply_text("Running wiki lint check...")
+    message = update.effective_message
+    if message is None:
+        return
+
+    await message.reply_text("Running wiki lint check...")
 
     try:
         report_text = await asyncio.to_thread(_run_lint)
     except Exception as e:
         logger.exception("Wiki lint failed")
-        await update.message.reply_text(f"Wiki lint failed: {e}")
+        await message.reply_text(f"Wiki lint failed: {e}")
         return
 
-    await update.message.reply_text(report_text)
+    await message.reply_text(report_text)
 
 
 async def wikistats_command(update: "Update", context: "ContextTypes.DEFAULT_TYPE") -> None:
     """
     /wikistats - Show wiki statistics.
     """
+    message = update.effective_message
+    if message is None:
+        return
+
     try:
         stats_text = await asyncio.to_thread(_compute_stats)
     except Exception as e:
         logger.exception("Wiki stats failed")
-        await update.message.reply_text(f"Wiki stats failed: {e}")
+        await message.reply_text(f"Wiki stats failed: {e}")
         return
 
-    await update.message.reply_text(stats_text)
+    await message.reply_text(stats_text)
 
 
-def trigger_wiki_ingest(content, operation_type: str) -> None:
+def trigger_wiki_ingest(
+    content,
+    operation_type: str,
+    loop: Optional[asyncio.AbstractEventLoop] = None,
+) -> None:
     """
     Synchronous hook called from EDITH post-save paths.
     Wraps WikiBuilder.process_ingest() with error handling.
 
     Called via asyncio.to_thread() from the async bot handlers.
     Never raises - logs errors silently to avoid breaking the main pipeline.
+
+    `loop` is the caller's running event loop. Ingest sends no Telegram
+    message today; the parameter keeps the hook interface uniform with
+    trigger_wiki_auto_file, which needs it to notify from a worker thread.
     """
     try:
         from wiki import get_wiki_builder
@@ -131,12 +147,16 @@ def trigger_wiki_auto_file(
     sources: list,
     bot_send_message=None,
     chat_id: Optional[int] = None,
+    loop: Optional[asyncio.AbstractEventLoop] = None,
 ) -> None:
     """
     Auto-file a high-confidence EDITH answer into the wiki.
 
-    Called when citation_count >= threshold. Optionally sends a
-    Telegram notification about the new wiki page.
+    Called when citation_count >= threshold, typically from a worker thread
+    via asyncio.to_thread(). Optionally sends a Telegram notification about
+    the new wiki page; that requires `loop` (the bot's running event loop,
+    e.g. asyncio.get_running_loop() captured in the handler) because worker
+    threads have no event loop of their own.
     """
     try:
         from wiki import get_wiki_builder
@@ -151,22 +171,34 @@ def trigger_wiki_auto_file(
 
             # Send Telegram notification if configured
             if bot_send_message and chat_id:
-                try:
-                    from config import wiki_config
-                    if getattr(wiki_config, "wiki_telegram_notify_on_auto_file", True):
-                        page_name = result.pages_created[0] if result.pages_created else "unknown"
-                        display = page_name.replace("-", " ").title()
-                        asyncio.get_event_loop().create_task(
-                            bot_send_message(
-                                chat_id=chat_id,
-                                text=f"Filed new wiki page: {display}",
-                            )
-                        )
-                except Exception:
-                    logger.debug("Could not send auto-file notification", exc_info=True)
+                _notify_auto_file(result, bot_send_message, chat_id, loop)
 
     except Exception:
         logger.exception("Wiki auto-file failed (non-fatal)")
+
+
+def _notify_auto_file(result, bot_send_message, chat_id: int, loop) -> None:
+    """Schedule the auto-file notification on the bot's event loop."""
+    try:
+        from config import wiki_config
+        if not getattr(wiki_config, "wiki_telegram_notify_on_auto_file", True):
+            return
+    except ImportError:
+        pass
+
+    if loop is None:
+        logger.debug("No event loop passed to trigger_wiki_auto_file; skipping notification")
+        return
+
+    page_name = result.pages_created[0] if result.pages_created else "unknown"
+    display = page_name.replace("-", " ").title()
+    try:
+        asyncio.run_coroutine_threadsafe(
+            bot_send_message(chat_id=chat_id, text=f"Filed new wiki page: {display}"),
+            loop,
+        )
+    except Exception:
+        logger.debug("Could not send auto-file notification", exc_info=True)
 
 
 # ── Internal helpers ────────────────────────────────────────────────────

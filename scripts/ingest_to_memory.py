@@ -17,10 +17,9 @@ from helper_functions.link_ingestion import (
     InputType,
     detect_input_type,
     prepare_link_preview,
-    upload_to_edith,
-    upload_to_knowledge_archive,
-    upload_to_local_memory,
+    save_link_preview,
 )
+from helper_functions.memory_palace_db import MemoryPalaceDB
 
 
 def main():
@@ -31,7 +30,7 @@ def main():
 Examples:
     python scripts/ingest_to_memory.py https://youtu.be/abc123
     python scripts/ingest_to_memory.py https://paulgraham.com/ds.html --num 10 --auto
-    python scripts/ingest_to_memory.py paper.pdf --skip-distill
+    python scripts/ingest_to_memory.py /absolute/path/to/transcript.md
     python scripts/ingest_to_memory.py article.pdf --tier strategic
 """,
     )
@@ -40,8 +39,8 @@ Examples:
         "--num",
         "-n",
         type=int,
-        default=13,
-        help="Number of takeaways to extract (default: 13)",
+        default=None,
+        help="Override the adaptive lesson count (default: 5/8/13/15 by source length)",
     )
     parser.add_argument(
         "--auto",
@@ -49,15 +48,10 @@ Examples:
         help="Skip interactive approval, upload immediately",
     )
     parser.add_argument(
-        "--skip-distill",
-        action="store_true",
-        help="Store takeaways as-is without EDITH distillation (faster)",
-    )
-    parser.add_argument(
         "--tier",
-        default="smart",
+        default=None,
         choices=["fast", "smart", "strategic"],
-        help="LLM tier for takeaway extraction (default: smart)",
+        help="Override the per-chunk model tier (default: configured fast tier)",
     )
     parser.add_argument(
         "--verbose",
@@ -85,19 +79,22 @@ Examples:
 
     print(f"\nDetected input type: {input_type}")
     print("Extracting content...")
+    db = MemoryPalaceDB()
 
     try:
         preview = prepare_link_preview(
             args.source,
             num_takeaways=args.num,
             tier=args.tier,
+            db=db,
         )
     except Exception as exc:
         print(f"Error extracting content: {exc}")
         raise SystemExit(1) from exc
 
     print(f"  Extracted {preview.content.word_count} words from: {preview.content.title}\n")
-    print(f"Extracted {len(preview.takeaways)} takeaways (tier: {args.tier})...")
+    tier_label = args.tier or "configured fast-map/smart-curation"
+    print(f"Extracted {len(preview.takeaways)} takeaways (tier: {tier_label})...")
 
     if not preview.takeaways:
         print("No takeaways extracted. Exiting.")
@@ -116,34 +113,19 @@ Examples:
             raise SystemExit(0)
 
     print(f"\n{'=' * 60}")
-    distill_label = "raw" if args.skip_distill else "with distillation"
-    print(f"\n[1/3] Uploading to EDITH Lessons ({distill_label})...")
-    edith_count = upload_to_edith(
-        preview.takeaways,
-        preview.content,
-        skip_distill=args.skip_distill,
+    print("\nSaving approved preview...")
+    result = save_link_preview(
+        preview,
+        save_archive=input_type in (InputType.YOUTUBE, InputType.URL, InputType.PDF),
+        db=db,
     )
-    print(f"  Done: {edith_count}/{len(preview.takeaways)} lessons saved")
-
-    print("\n[2/3] Uploading to Local Memory Palace...")
-    try:
-        status = upload_to_local_memory(preview.content, preview.takeaways)
-        print(f"  {status}")
-    except Exception as exc:
-        print(f"  Failed: {exc}")
-
-    if input_type in (InputType.YOUTUBE, InputType.URL):
-        print("\n[3/3] Uploading to Knowledge Archive...")
-        try:
-            archive_status = upload_to_knowledge_archive(preview.content)
-            print(f"  {archive_status}")
-        except Exception as exc:
-            print(f"  Failed: {exc}")
-    else:
-        print("\n[3/3] Knowledge Archive: skipped (local files not archived)")
+    print(f"  EDITH lessons: {result.edith_count}/{len(preview.takeaways)} saved")
+    print(f"  Duplicates skipped: {result.duplicate_count}")
+    print(f"  Local Memory: {result.local_memory_status}")
+    print(f"  Knowledge Archive: {result.archive_status}")
 
     print(f"\n{'=' * 60}")
-    print(f"Done! {edith_count} lessons ingested from: {preview.content.title}")
+    print(f"Done! {result.edith_count} lessons ingested from: {preview.content.title}")
     print(f"{'=' * 60}\n")
 
 

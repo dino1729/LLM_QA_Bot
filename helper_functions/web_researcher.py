@@ -159,40 +159,16 @@ Your report should:
 
 Now, write a comprehensive research report:"""
 
-        if model_name:
-            from openai import OpenAI
-
-            if provider == "litellm":
-                client = OpenAI(
-                    base_url=config.litellm_base_url,
-                    api_key=config.litellm_api_key,
-                )
-            else:
-                client = OpenAI(
-                    base_url=config.ollama_base_url,
-                    api_key="ollama",
-                )
-
-            response = client.chat.completions.create(
-                model=model_name,
-                messages=[{"role": "user", "content": research_prompt}],
-                temperature=0.3,
-                max_tokens=4000,
-            )
-
-            message = response.choices[0].message
-            report = message.content
-            if not report and hasattr(message, "reasoning_content") and message.reasoning_content:
-                report = message.reasoning_content
-            if not report:
-                report = "Unable to generate research report. The model returned an empty response."
-        else:
-            llm_client = get_client(provider=provider, model_tier="smart")
-            report = llm_client.chat_completion(
-                messages=[{"role": "user", "content": research_prompt}],
-                temperature=0.3,
-                max_tokens=4000,
-            )
+        # Route through the unified client so provider quirks (e.g. reasoning
+        # models returning reasoning_content) are handled in one place.
+        llm_client = get_client(provider=provider, model_tier="smart", model_name=model_name or None)
+        report = llm_client.chat_completion(
+            messages=[{"role": "user", "content": research_prompt}],
+            temperature=0.3,
+            max_tokens=4000,
+        )
+        if not report:
+            report = "Unable to generate research report. The model returned an empty response."
 
         report += "\n\n---\n\n**Sources:**\n"
         for i, source in enumerate(scraped_contents, 1):

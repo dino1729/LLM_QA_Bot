@@ -1,5 +1,4 @@
-import pytest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 from helper_functions import trip_planner
 
 class TestGenerateTripPlan:
@@ -42,11 +41,33 @@ class TestGenerateTripPlan:
         """Test with default model"""
         mock_generate_chat.return_value = "Trip plan"
         
-        result = trip_planner.generate_trip_plan("London", "4")
-        
-        # Verify default model is used
+        with patch('helper_functions.trip_planner.config.default_trip_model_name', None):
+            trip_planner.generate_trip_plan("London", "4")
+
+        # With no config default, fall back to the smart tier
         _, kwargs = mock_generate_chat.call_args
         assert kwargs["model_name"] == "LITELLM_SMART"
+
+    @patch('helper_functions.trip_planner.generate_chat')
+    def test_default_model_comes_from_config_and_is_normalized(self, mock_generate_chat):
+        """A bare config default like "test-bare-model" becomes LITELLM:test-bare-model"""
+        mock_generate_chat.return_value = "Result"
+
+        with patch('helper_functions.trip_planner.config.default_trip_model_name', "test-bare-model"):
+            trip_planner.generate_trip_plan("London", "4")
+
+        _, kwargs = mock_generate_chat.call_args
+        assert kwargs["model_name"] == "LITELLM:test-bare-model"
+
+    @patch('helper_functions.trip_planner.generate_chat')
+    def test_bare_model_argument_is_normalized(self, mock_generate_chat):
+        """A bare model passed in by the API is prefixed so generate_chat accepts it"""
+        mock_generate_chat.return_value = "Result"
+
+        trip_planner.generate_trip_plan("London", "4", "test-bare-model")
+
+        _, kwargs = mock_generate_chat.call_args
+        assert kwargs["model_name"] == "LITELLM:test-bare-model"
 
     @patch('helper_functions.trip_planner.generate_chat')
     def test_generate_trip_plan_custom_model(self, mock_generate_chat):

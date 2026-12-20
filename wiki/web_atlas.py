@@ -326,7 +326,10 @@ def _split_frontmatter(text: str) -> Tuple[dict, str]:
         return {}, text
     try:
         metadata = yaml.safe_load(match.group(1)) or {}
-    except yaml.YAMLError:
+    except (yaml.YAMLError, TypeError, ValueError):
+        metadata = {}
+    if not isinstance(metadata, dict):
+        # Frontmatter that parses to a scalar/list has no usable fields
         metadata = {}
     return metadata, text[match.end():]
 

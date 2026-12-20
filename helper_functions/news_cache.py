@@ -76,11 +76,34 @@ def load_news_cache(
         return None
 
 
-def is_cache_valid(
-    output_dir: Path = DEFAULT_OUTPUT_DIR, max_age_hours: int = CACHE_MAX_AGE_HOURS
+def merge_and_save_news_cache(
+    news_data: Dict[str, Optional[str]], output_dir: Path = DEFAULT_OUTPUT_DIR
 ) -> bool:
-    """Check if cache exists and is still valid."""
-    return load_news_cache(output_dir, max_age_hours) is not None
+    """
+    Save only the non-empty categories in ``news_data``, merged over any
+    categories already cached today. A failed category (None/empty) never
+    overwrites good same-day content. Returns True if anything was saved.
+    """
+    successful = {k: v for k, v in (news_data or {}).items() if isinstance(v, str) and v.strip()}
+    if not successful:
+        logger.warning("No successful news categories to cache; leaving existing cache untouched")
+        return False
+
+    merged: Dict[str, str] = {}
+    cache_file = _cache_path(output_dir)
+    if cache_file.exists():
+        try:
+            with open(cache_file, "r", encoding="utf-8") as f:
+                existing = json.load(f)
+            if existing.get("date_iso") == datetime.now().strftime("%Y-%m-%d"):
+                merged.update(
+                    {k: v for k, v in (existing.get("news") or {}).items() if isinstance(v, str) and v.strip()}
+                )
+        except Exception as e:
+            logger.warning("Could not read existing news cache for merge: %s", e)
+
+    merged.update(successful)
+    return save_news_cache(merged, output_dir)
 
 
 def get_cache_info(

@@ -270,7 +270,7 @@ class WebKnowledgeDB:
 
         try:
             # Direct lookup since add_knowledge uses doc_id=knowledge.id
-            data = self._store._documents.get(knowledge_id)
+            data = self._store.get_raw(knowledge_id)
             if data is not None:
                 expires_at_str = data["metadata"].get("expires_at")
                 if expires_at_str:
@@ -280,48 +280,6 @@ class WebKnowledgeDB:
         except Exception as e:
             logger.warning(f"Error checking staleness: {e}")
             return True
-
-    def get_expired(self) -> List[WebKnowledge]:
-        """
-        Get all expired knowledge entries.
-
-        Returns:
-            List of expired WebKnowledge objects
-        """
-        all_knowledge = self.get_all_knowledge()
-        now = datetime.now()
-        return [k for k in all_knowledge if k.metadata.expires_at < now]
-
-    def delete_expired(self) -> int:
-        """
-        Delete all expired knowledge entries.
-
-        Returns:
-            Number of entries deleted
-        """
-        if self._store is None:
-            return 0
-
-        now = datetime.now()
-        to_delete = []
-
-        for doc_id, data in self._store.docs.items():
-            expires_at_str = data["metadata"].get("expires_at")
-            if expires_at_str:
-                try:
-                    expires_at = datetime.fromisoformat(expires_at_str)
-                    if expires_at < now:
-                        to_delete.append(doc_id)
-                except ValueError:
-                    continue
-
-        for doc_id in to_delete:
-            self._store.delete_document(doc_id)
-
-        if to_delete:
-            logger.info(f"Deleted {len(to_delete)} expired web knowledge entries")
-
-        return len(to_delete)
 
     def url_exists(self, url: str) -> bool:
         """

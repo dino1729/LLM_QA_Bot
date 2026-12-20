@@ -16,7 +16,7 @@ import logging
 import os
 import sys
 import time
-from typing import List, Optional, Callable
+from typing import List, Optional
 
 import numpy as np
 
@@ -293,7 +293,7 @@ class ChatterboxTTS:
             elif self.device == "mps":
                 print(f"-> PyTorch version: {torch.__version__}")
             else:
-                print(f"-> Using CPU inference")
+                print("-> Using CPU inference")
                 print(f"-> PyTorch version: {torch.__version__}")
 
         except ImportError as e:
@@ -360,7 +360,7 @@ class ChatterboxTTS:
             if self.device == "cuda" and self._torch.cuda.is_available():
                 memory_allocated = self._torch.cuda.memory_allocated(0) / (1024**3)  # GB
                 memory_reserved = self._torch.cuda.memory_reserved(0) / (1024**3)  # GB
-                print(f"-> Model loaded on GPU successfully")
+                print("-> Model loaded on GPU successfully")
                 print(f"-> GPU memory allocated: {memory_allocated:.2f} GB")
                 print(f"-> GPU memory reserved: {memory_reserved:.2f} GB")
             else:
@@ -545,159 +545,6 @@ class ChatterboxTTS:
         except Exception as e:
             print(f"-> Error saving audio: {e}")
             return False
-
-    def synthesize_to_file(
-        self,
-        text: str,
-        output_path: str,
-        audio_prompt_path: Optional[str] = None,
-        language_id: Optional[str] = None,
-        cfg_weight: Optional[float] = None,
-        exaggeration: Optional[float] = None,
-    ) -> bool:
-        """Synthesize speech and save directly to file.
-
-        Args:
-            text: Text to synthesize
-            output_path: Path to save audio file
-            audio_prompt_path: Path to reference audio for voice cloning
-            language_id: Language code for multilingual model
-            cfg_weight: Classifier-free guidance weight override
-            exaggeration: Exaggeration level override
-
-        Returns:
-            True if successful, False otherwise
-        """
-        audio_data = self.synthesize(
-            text,
-            audio_prompt_path=audio_prompt_path,
-            language_id=language_id,
-            cfg_weight=cfg_weight,
-            exaggeration=exaggeration,
-        )
-
-        if audio_data is None or len(audio_data) == 0:
-            return False
-
-        return self.save_audio(audio_data, output_path)
-
-    def _chunk_audio(self, audio_data: np.ndarray, chunk_size: int) -> List[np.ndarray]:
-        """Split audio into chunks for playback with amplitude monitoring."""
-        return [audio_data[i : i + chunk_size] for i in range(0, len(audio_data), chunk_size)]
-
-    def play_audio_with_amplitude(
-        self,
-        audio_data: np.ndarray,
-        amplitude_callback: Optional[Callable[[float], None]] = None,
-        chunk_duration: float = 0.02,
-    ) -> None:
-        """Play audio with optional amplitude callback for animation.
-
-        Args:
-            audio_data: Audio data to play
-            amplitude_callback: Optional callback function that receives amplitude (0.0-1.0)
-            chunk_duration: Duration of each chunk in seconds (default: 0.02s = 20ms)
-        """
-        if audio_data is None or len(audio_data) == 0:
-            if amplitude_callback:
-                amplitude_callback(0.0)
-            return
-
-        audio_float = audio_data.astype(np.float32, copy=False)
-        chunk_size = max(1, int(self.sample_rate * chunk_duration))
-        chunks = self._chunk_audio(audio_float, chunk_size)
-        if not chunks:
-            return
-
-        # Calculate normalized amplitude levels
-        rms_values = [float(np.sqrt(np.mean(np.square(chunk)) + 1e-8)) for chunk in chunks]
-        max_rms = max(rms_values) or 1.0
-        normalized_levels = [min(rms / max_rms, 1.0) for rms in rms_values]
-
-        # Convert to int16 for playback
-        audio_int16 = np.clip(audio_float * 32767.0, -32768, 32767).astype(np.int16)
-
-        # Lazy import: pyaudio is only needed for live speaker playback, not for
-        # file generation. Keeping it out of module scope lets headless hosts
-        # (e.g. a file-only TTS cron) import this module without PortAudio installed.
-        try:
-            import pyaudio
-        except ImportError as exc:
-            raise RuntimeError(
-                "pyaudio is required for live audio playback but is not installed. "
-                "Install it (and system PortAudio) only on hosts that play audio; "
-                "the file-generating cron path does not need it."
-            ) from exc
-
-        pa = pyaudio.PyAudio()
-        stream = None
-
-        try:
-            stream = pa.open(
-                format=pyaudio.paInt16,
-                channels=1,
-                rate=self.sample_rate,
-                output=True,
-                frames_per_buffer=4096,
-            )
-
-            cursor = 0
-            for chunk, level in zip(chunks, normalized_levels):
-                frames = audio_int16[cursor : cursor + len(chunk)]
-                stream.write(frames.tobytes())
-                cursor += len(chunk)
-                if amplitude_callback:
-                    amplitude_callback(level)
-        finally:
-            if stream is not None:
-                try:
-                    output_latency = stream.get_output_latency()
-                except Exception:
-                    output_latency = 0.0
-
-                drain_wait = (
-                    max(output_latency, chunk_duration)
-                    if output_latency and output_latency > 0
-                    else chunk_duration
-                )
-                if drain_wait > 0:
-                    time.sleep(drain_wait)
-
-                if amplitude_callback:
-                    amplitude_callback(0.0)
-                stream.stop_stream()
-                stream.close()
-            elif amplitude_callback:
-                amplitude_callback(0.0)
-            pa.terminate()
-
-    def get_supported_languages(self) -> List[str]:
-        """Return list of supported languages for multilingual model.
-
-        Returns:
-            List of language codes, or empty list for non-multilingual models
-        """
-        if self.model_type == "multilingual":
-            return [
-                "ar", "da", "de", "el", "en", "es", "fi", "fr", "he", "hi",
-                "it", "ja", "ko", "ms", "nl", "no", "pl", "pt", "ru", "sv",
-                "sw", "tr", "zh"
-            ]
-        return []
-
-    def get_gpu_memory_info(self) -> dict:
-        """Get current GPU memory usage information.
-
-        Returns:
-            Dictionary with GPU memory statistics in GB
-        """
-        if self._torch and self._torch.cuda.is_available():
-            return {
-                "allocated_gb": self._torch.cuda.memory_allocated(0) / (1024**3),
-                "reserved_gb": self._torch.cuda.memory_reserved(0) / (1024**3),
-                "total_gb": self._torch.cuda.get_device_properties(0).total_memory / (1024**3),
-            }
-        return {}
 
 
 # Cache for model instances (one per model type)

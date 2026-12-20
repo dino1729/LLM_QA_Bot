@@ -8,7 +8,6 @@ This module provides:
 - Recent entries listing for API browsing
 - Domain and tag statistics
 """
-import json
 import logging
 import uuid
 from collections import Counter
@@ -216,7 +215,7 @@ class KnowledgeArchiveDB:
             return None
 
         try:
-            data = self._store._documents.get(entry_id)
+            data = self._store.get_raw(entry_id)
             if data is not None:
                 return self._data_to_entry(entry_id, data)
         except Exception as e:
@@ -328,7 +327,7 @@ class KnowledgeArchiveDB:
 
         entries = []
         try:
-            for doc_id, data in self._store._documents.items():
+            for doc_id, data in self._store.docs.items():
                 try:
                     entry = self._data_to_entry(doc_id, data)
                     entries.append(entry)

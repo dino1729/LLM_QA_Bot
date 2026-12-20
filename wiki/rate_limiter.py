@@ -46,7 +46,11 @@ class _TokenBucket:
         """
         Attempt to consume `cost` tokens. Blocks until available or timeout.
         Returns True if acquired, False if timed out.
+
+        A cost above capacity could never be satisfied, so it is clamped to
+        capacity (the call waits for a full bucket instead of failing).
         """
+        cost = min(float(cost), self.capacity)
         deadline = time.monotonic() + timeout_seconds
         while True:
             with self.lock:
@@ -54,14 +58,21 @@ class _TokenBucket:
                 if self.tokens >= cost:
                     self.tokens -= cost
                     return True
+                # Read the deficit under the lock so it is consistent with _refill
+                deficit = cost - self.tokens
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return False
             # Sleep a fraction of the time needed to refill the deficit
-            deficit = cost - self.tokens
-            wait = min(deficit / self.refill_rate, remaining, 1.0)
+            wait = min(deficit / max(self.refill_rate, 1e-9), remaining, 1.0)
             time.sleep(max(wait, 0.05))
+
+    def release(self, cost: float) -> None:
+        """Return previously acquired tokens (e.g. when a paired acquire failed)."""
+        with self.lock:
+            self._refill()
+            self.tokens = min(self.capacity, self.tokens + min(float(cost), self.capacity))
 
 
 class RateLimiter:
@@ -125,6 +136,8 @@ class RateLimiter:
             return False
 
         if not tok_bucket.acquire(float(estimated_tokens), timeout_seconds):
+            # The call will not happen, so hand the request slot back
+            req_bucket.release(1.0)
             logger.warning(
                 "Rate limit timeout (tokens) for %s (%d tokens)",
                 model_name,

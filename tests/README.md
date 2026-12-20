@@ -116,7 +116,6 @@ Contains shared fixtures:
 - `temp_bing_folder` - Temporary Bing search directory
 - `mock_openai_client` - Mock OpenAI client
 - `mock_unified_llm_client` - Mock UnifiedLLMClient
-- `mock_riva_asr_service` - Mock NVIDIA Riva ASR
 - `mock_riva_tts_service` - Mock NVIDIA Riva TTS
 - And more...
 

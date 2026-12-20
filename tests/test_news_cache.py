@@ -4,8 +4,7 @@ Tests for news_cache.py - News caching functionality
 import pytest
 import json
 from datetime import datetime, timedelta
-from pathlib import Path
-from unittest.mock import Mock, patch, mock_open
+from unittest.mock import patch
 from helper_functions import news_cache
 
 
@@ -241,41 +240,52 @@ class TestLoadNewsCache:
         assert loaded_data is not None
 
 
-class TestIsCacheValid:
-    """Tests for is_cache_valid() function"""
-    
-    def test_is_cache_valid_true(self, temp_cache_dir, sample_news_data):
-        """Test cache validity check when cache is valid"""
+class TestMergeAndSaveNewsCache:
+    """Regression: failed categories must never overwrite good same-day cache."""
+
+    def _read(self, cache_dir):
+        with open(cache_dir / "news_cache.json") as f:
+            return json.load(f)["news"]
+
+    def test_failed_categories_keep_existing_content(self, temp_cache_dir, sample_news_data):
         news_cache.save_news_cache(sample_news_data, temp_cache_dir)
-        
-        is_valid = news_cache.is_cache_valid(temp_cache_dir)
-        
-        assert is_valid is True
-    
-    def test_is_cache_valid_false_not_exists(self, temp_cache_dir):
-        """Test cache validity when cache doesn't exist"""
-        is_valid = news_cache.is_cache_valid(temp_cache_dir)
-        
-        assert is_valid is False
-    
-    def test_is_cache_valid_false_expired(self, temp_cache_dir, sample_news_data):
-        """Test cache validity when cache is expired"""
-        # Save and modify to be expired
+
+        saved = news_cache.merge_and_save_news_cache(
+            {"technology": "Fresh tech", "financial": None, "india": ""}, temp_cache_dir
+        )
+
+        assert saved is True
+        assert self._read(temp_cache_dir) == {
+            "technology": "Fresh tech",
+            "financial": "Financial market updates",
+            "india": "India news summary",
+        }
+
+    def test_all_failed_does_not_touch_cache(self, temp_cache_dir, sample_news_data):
         news_cache.save_news_cache(sample_news_data, temp_cache_dir)
-        
+        before = (temp_cache_dir / "news_cache.json").read_text()
+
+        saved = news_cache.merge_and_save_news_cache(
+            {"technology": None, "financial": None, "india": None}, temp_cache_dir
+        )
+
+        assert saved is False
+        assert (temp_cache_dir / "news_cache.json").read_text() == before
+
+    def test_previous_day_cache_is_not_merged(self, temp_cache_dir, sample_news_data):
+        news_cache.save_news_cache(sample_news_data, temp_cache_dir)
         cache_file = temp_cache_dir / "news_cache.json"
-        with open(cache_file, "r") as f:
-            cache_data = json.load(f)
-        
-        old_time = datetime.now() - timedelta(hours=10)
-        cache_data["timestamp"] = old_time.isoformat()
-        
-        with open(cache_file, "w") as f:
-            json.dump(cache_data, f)
-        
-        is_valid = news_cache.is_cache_valid(temp_cache_dir, max_age_hours=6)
-        
-        assert is_valid is False
+        data = json.loads(cache_file.read_text())
+        data["date_iso"] = "2000-01-01"
+        cache_file.write_text(json.dumps(data))
+
+        news_cache.merge_and_save_news_cache({"technology": "Fresh tech"}, temp_cache_dir)
+
+        assert self._read(temp_cache_dir) == {"technology": "Fresh tech"}
+
+    def test_no_existing_cache(self, temp_cache_dir):
+        assert news_cache.merge_and_save_news_cache({"india": "x"}, temp_cache_dir) is True
+        assert self._read(temp_cache_dir) == {"india": "x"}
 
 
 class TestGetCacheInfo:

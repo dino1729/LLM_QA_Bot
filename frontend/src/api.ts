@@ -4,7 +4,10 @@ const API_BASE = '/api';
  * Default timeout for API calls in milliseconds (30 seconds)
  */
 const DEFAULT_TIMEOUT = 30000;
-const INTERNET_CHAT_TIMEOUT = 180000;
+/** Image generation/editing, prompt helpers, and trip/cravings planning (3 minutes) */
+const LONG_TASK_TIMEOUT = 180000;
+/** Document analysis can download and transcribe long media (10 minutes) */
+const ANALYZE_TIMEOUT = 600000;
 
 export interface ApiError extends Error {
   status?: number;
@@ -21,6 +24,41 @@ export interface MemoryMetadata {
 
 export function isAbortError(error: unknown): error is ApiError {
   return error instanceof Error && Boolean((error as ApiError).aborted);
+}
+
+/** True when the request was aborted by its own timeout rather than by the user. */
+export function isTimeoutError(error: unknown): error is ApiError {
+  return isAbortError(error) && Boolean(error.timeout);
+}
+
+/**
+ * Extract a readable error message from a non-ok response.
+ * Understands FastAPI's {"detail": ...} as well as {"error"} / {"message"} bodies.
+ */
+async function readErrorMessage(response: Response): Promise<string> {
+  const fallback = `API call failed: ${response.status} ${response.statusText}`.trim();
+  try {
+    const contentType = response.headers.get('content-type');
+    if (contentType && contentType.includes('application/json')) {
+      const errorData = await response.json();
+      const field = errorData?.detail ?? errorData?.error ?? errorData?.message;
+      if (typeof field === 'string' && field) return field;
+      if (field !== undefined) return JSON.stringify(field);
+      return JSON.stringify(errorData);
+    }
+    const text = await response.text();
+    return text || fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+async function throwForStatus(response: Response): Promise<void> {
+  if (response.ok) return;
+  const error = new Error(await readErrorMessage(response)) as ApiError;
+  error.status = response.status;
+  error.statusText = response.statusText;
+  throw error;
 }
 
 /**
@@ -85,49 +123,8 @@ function apiCall<T>(
         timeoutId = null;
       }
       
-      // For non-ok responses, attempt to extract error message from response body
-      if (!response.ok) {
-        let errorMessage = `API call failed: ${response.status} ${response.statusText}`;
-        
-        try {
-          // Try to parse JSON error response
-          const contentType = response.headers.get('content-type');
-          if (contentType && contentType.includes('application/json')) {
-            const errorData = await response.json();
-            // Extract error message from common error response formats
-            if (errorData.error) {
-              errorMessage = typeof errorData.error === 'string' 
-                ? errorData.error 
-                : JSON.stringify(errorData.error);
-            } else if (errorData.message) {
-              errorMessage = errorData.message;
-            } else if (errorData.detail) {
-              errorMessage = errorData.detail;
-            } else {
-              // Fallback: stringify the entire error object if no standard field found
-              errorMessage = JSON.stringify(errorData);
-            }
-          } else {
-            // For non-JSON responses, try to get text
-            try {
-              const text = await response.text();
-              if (text) {
-                errorMessage = text;
-              }
-            } catch {
-              // If text parsing also fails, use the default message
-            }
-          }
-        } catch {
-          // If JSON parsing fails, fall back to safe default message
-          errorMessage = `API call failed: ${response.status} ${response.statusText}`;
-        }
-        
-        const error = new Error(errorMessage) as ApiError;
-        error.status = response.status;
-        error.statusText = response.statusText;
-        throw error;
-      }
+      // For non-ok responses, surface the server's error detail
+      await throwForStatus(response);
       
       // For successful responses, attempt to parse JSON with error handling
       try {
@@ -180,10 +177,6 @@ function apiCall<T>(
 
 // Response type definitions
 
-export interface HealthResponse {
-  status: string;
-}
-
 export interface ModelListResponse {
   models: string[];
 }
@@ -202,16 +195,8 @@ export interface AnalyzeResponse {
   file_memoryupload_status?: string;
 }
 
-export interface DocQAResponse {
-  answer: string;
-}
-
 export interface DocQAResetResponse {
   status: string;
-}
-
-export interface ChatResponse {
-  response: string;
 }
 
 export interface InternetSource {
@@ -256,10 +241,6 @@ export interface ImageSurpriseResponse {
 
 export interface ImageUploadResponse {
   file_path: string;
-}
-
-export interface MemorySaveResponse {
-  status: string;
 }
 
 export interface MemorySearchResponse {
@@ -347,9 +328,6 @@ export interface WikiListResponse {
 }
 
 export const api = {
-  health: (): CancellableApiCall<HealthResponse> => 
-    apiCall<HealthResponse>(`${API_BASE}/health`),
-  
   models: {
     list: (provider: string): CancellableApiCall<ModelListResponse> => 
       apiCall<ModelListResponse>(`${API_BASE}/models/${provider}`),
@@ -360,38 +338,31 @@ export const api = {
       apiCall<AnalyzeResponse>(`${API_BASE}/analyze/file`, {
         method: 'POST',
         body: formData
-      }),
+      }, ANALYZE_TIMEOUT),
     
     youtube: (url: string, memorize: boolean, model: string): CancellableApiCall<AnalyzeResponse> => 
       apiCall<AnalyzeResponse>(`${API_BASE}/analyze/youtube`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url, memorize, model_name: model })
-      }),
+      }, ANALYZE_TIMEOUT),
     
     article: (url: string, memorize: boolean, model: string): CancellableApiCall<AnalyzeResponse> => 
       apiCall<AnalyzeResponse>(`${API_BASE}/analyze/article`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url, memorize, model_name: model })
-      }),
+      }, ANALYZE_TIMEOUT),
     
     media: (url: string, memorize: boolean, model: string): CancellableApiCall<AnalyzeResponse> => 
       apiCall<AnalyzeResponse>(`${API_BASE}/analyze/media`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url, memorize, model_name: model })
-      }),
+      }, ANALYZE_TIMEOUT),
   },
   
   docqa: {
-    ask: (message: string, history: string[][], model: string): CancellableApiCall<DocQAResponse> => 
-      apiCall<DocQAResponse>(`${API_BASE}/docqa/ask`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message, history, model_name: model })
-      }),
-    
     askStream: (message: string, history: string[][], model: string, onChunk: (chunk: string) => void): CancellableApiCall<void> => {
       const controller = new AbortController();
       const signal = controller.signal;
@@ -405,7 +376,7 @@ export const api = {
             signal
           });
 
-          if (!response.ok) throw new Error(`API error: ${response.status}`);
+          await throwForStatus(response);
           if (!response.body) throw new Error('No response body');
 
           const reader = response.body.getReader();
@@ -439,13 +410,6 @@ export const api = {
   },
   
   chat: {
-    internet: (message: string, history: string[][], model: string, max_tokens: number, temperature: number): CancellableApiCall<ChatResponse> => 
-      apiCall<ChatResponse>(`${API_BASE}/chat/internet`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message, history, model_name: model, max_tokens, temperature })
-      }, INTERNET_CHAT_TIMEOUT),
-
     internetStream: (
       message: string,
       history: string[][],
@@ -466,7 +430,7 @@ export const api = {
             signal
           });
 
-          if (!response.ok) throw new Error(`API error: ${response.status}`);
+          await throwForStatus(response);
           if (!response.body) throw new Error('No response body');
 
           const reader = response.body.getReader();
@@ -515,14 +479,14 @@ export const api = {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ city, days, model_name: model })
-      }),
+      }, LONG_TASK_TIMEOUT),
     
     cravings: (city: string, cuisine: string, model: string): CancellableApiCall<CravingsResponse> => 
       apiCall<CravingsResponse>(`${API_BASE}/fun/cravings`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ city, cuisine, model_name: model })
-      }),
+      }, LONG_TASK_TIMEOUT),
   },
   
   image: {
@@ -531,28 +495,28 @@ export const api = {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ prompt, enhanced_prompt, size, provider })
-      }),
+      }, LONG_TASK_TIMEOUT),
       
     edit: (img_path: string, prompt: string, enhanced_prompt: string, size: string, provider: string): CancellableApiCall<ImageEditResponse> => 
       apiCall<ImageEditResponse>(`${API_BASE}/image/edit`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ img_path, prompt, enhanced_prompt, size, provider })
-      }),
+      }, LONG_TASK_TIMEOUT),
       
     enhance: (prompt: string, provider: string): CancellableApiCall<ImageEnhanceResponse> => 
       apiCall<ImageEnhanceResponse>(`${API_BASE}/image/enhance`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ prompt, provider })
-      }),
+      }, LONG_TASK_TIMEOUT),
     
     surprise: (provider: string): CancellableApiCall<ImageSurpriseResponse> => 
       apiCall<ImageSurpriseResponse>(`${API_BASE}/image/surprise`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ provider })
-      }),
+      }, LONG_TASK_TIMEOUT),
     
     upload: (file: File): CancellableApiCall<ImageUploadResponse> => {
       const fd = new FormData();
@@ -565,13 +529,6 @@ export const api = {
   },
 
   memoryPalace: {
-    save: (title: string, content: string, source_type: string, source_ref: string, model: string): CancellableApiCall<MemorySaveResponse> => 
-      apiCall<MemorySaveResponse>(`${API_BASE}/memory_palace/save`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ title, content, source_type, source_ref, model_name: model })
-      }),
-
     search: (query: string, model: string, top_k: number = 5): CancellableApiCall<MemorySearchResponse> => 
       apiCall<MemorySearchResponse>(`${API_BASE}/memory_palace/search`, {
         method: 'POST',
@@ -592,7 +549,7 @@ export const api = {
             signal
           });
 
-          if (!response.ok) throw new Error(`API error: ${response.status}`);
+          await throwForStatus(response);
           if (!response.body) throw new Error('No response body');
 
           const reader = response.body.getReader();

@@ -10,17 +10,56 @@ Run weekly alongside newsletter cron, or on-demand via /lint.
 import logging
 import re
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Set
+from typing import Callable, Dict, List, Literal, Optional, Tuple
 
 import yaml
 
 from wiki.entities import EntityRegistry
-from wiki.page_writer import PageWriter, _atomic_write
+from wiki.page_writer import PageWriter, _atomic_write, _count_sources_section
 
 logger = logging.getLogger(__name__)
 
-REQUIRED_FRONTMATTER = {"title", "type", "category", "created", "updated", "sources", "tags"}
+# Frontmatter schema (llm-wiki skill): title, type, created, updated, sources,
+# tags, plus category for this vault. The pipeline writes the "updated" date
+# as `last_updated`; skill-generated pages use `updated`. Either satisfies it.
+REQUIRED_FRONTMATTER = {"title", "type", "category", "created", "sources", "tags"}
+UPDATED_FIELDS = ("last_updated", "updated")
+_AUTO_FIXABLE_FIELDS = {"created", "last_updated"}
+
+_FRONTMATTER_RE = re.compile(r"^---\n(.*?)\n---", re.DOTALL)
+_SOURCES_SECTION_RE = re.compile(r"^## Sources[ \t]*\n(.*?)(?=^## |\Z)", re.DOTALL | re.MULTILINE)
+
+
+def _count_source_lines(body: str) -> Optional[int]:
+    """Count list items in the top-level ## Sources section (None if absent)."""
+    if not _SOURCES_SECTION_RE.search(body):
+        return None
+    return _count_sources_section(body)
+
+
+def _sub_in_frontmatter(
+    text: str,
+    pattern: str,
+    repl: "str | Callable[[re.Match], str]",
+) -> Tuple[str, int]:
+    """Apply a single MULTILINE substitution inside the frontmatter block only."""
+    match = _FRONTMATTER_RE.match(text)
+    if not match:
+        return text, 0
+    fm_new, n = re.subn(pattern, repl, match.group(1), count=1, flags=re.MULTILINE)
+    if n == 0:
+        return text, 0
+    return text[:match.start(1)] + fm_new + text[match.end(1):], n
+
+
+def _default_min_sources_medium() -> int:
+    try:
+        from config import wiki_config
+        return int(getattr(wiki_config, "wiki_lint_min_sources_medium_confidence", 2))
+    except Exception:
+        return 2
 
 
 @dataclass
@@ -33,6 +72,7 @@ class LintIssue:
     message: str
     auto_fixable: bool = False
     fixed: bool = False
+    field_name: str = ""
 
 
 @dataclass
@@ -66,7 +106,7 @@ class WikiLinter:
     2. Wikilink validity
     3. Orphan detection (0 inbound links)
     4. Source count consistency
-    5. Confidence upgrades (low->medium when sources >= 2)
+    5. Confidence upgrades (low->medium when sources >= min_sources_medium)
     6. Stale tensions (>30 days unresolved) [placeholder for future]
     7. Entity registry consistency
     """
@@ -76,10 +116,14 @@ class WikiLinter:
         vault_root: Path,
         registry: EntityRegistry,
         page_writer: Optional[PageWriter] = None,
+        min_sources_medium: Optional[int] = None,
     ) -> None:
         self.vault_root = vault_root
         self.registry = registry
         self.page_writer = page_writer or PageWriter(vault_root)
+        self.min_sources_medium = (
+            min_sources_medium if min_sources_medium is not None else _default_min_sources_medium()
+        )
 
     def run(self, auto_fix: bool = True) -> LintReport:
         """Run all lint checks. Returns a report."""
@@ -134,21 +178,25 @@ class WikiLinter:
 
         # Check required fields
         text = page_path.read_text(encoding="utf-8")
-        fm_match = re.match(r"^---\n(.*?)\n---", text, re.DOTALL)
+        fm_match = _FRONTMATTER_RE.match(text)
         if fm_match:
             try:
                 data = yaml.safe_load(fm_match.group(1)) or {}
-                missing = REQUIRED_FRONTMATTER - set(data.keys())
+            except yaml.YAMLError:
+                data = {}
+            if isinstance(data, dict):
+                missing = sorted(REQUIRED_FRONTMATTER - set(data.keys()))
+                if not any(f in data for f in UPDATED_FIELDS):
+                    missing.append("last_updated")
                 for field_name in missing:
                     issues.append(LintIssue(
                         page=page_path.stem,
                         severity="medium",
                         category="frontmatter",
                         message=f"Missing frontmatter field: {field_name}",
-                        auto_fixable=field_name in ("last_updated",),
+                        auto_fixable=field_name in _AUTO_FIXABLE_FIELDS,
+                        field_name=field_name,
                     ))
-            except yaml.YAMLError:
-                pass
 
         return issues
 
@@ -226,14 +274,9 @@ class WikiLinter:
             return issues
 
         body = self.page_writer.read_page_body(page_path)
-        # Count source entries in ## Sources section
-        sources_match = re.search(r"## Sources\n(.*?)(?:\n##|\Z)", body, re.DOTALL)
-        if sources_match:
-            source_lines = [
-                l for l in sources_match.group(1).strip().split("\n")
-                if l.strip().startswith("-")
-            ]
-            actual_count = len(source_lines)
+        # Count source entries in the top-level ## Sources section
+        actual_count = _count_source_lines(body)
+        if actual_count is not None:
             if actual_count != metadata.sources and actual_count > 0:
                 issues.append(LintIssue(
                     page=page_path.stem,
@@ -259,7 +302,7 @@ class WikiLinter:
         if not has_confidence:
             return issues
 
-        if metadata.confidence == "low" and metadata.sources >= 2:
+        if metadata.confidence == "low" and metadata.sources >= self.min_sources_medium:
             issues.append(LintIssue(
                 page=page_path.stem,
                 severity="low",
@@ -292,15 +335,16 @@ class WikiLinter:
             self._fix_source_count(issue)
         elif issue.category == "confidence":
             self._fix_confidence_upgrade(issue)
-        elif issue.category == "frontmatter" and "updated" in issue.message:
-            self._fix_updated(issue)
+        elif issue.category == "frontmatter" and issue.field_name in _AUTO_FIXABLE_FIELDS:
+            self._fix_missing_date_field(issue)
 
     def _fix_source_count(self, issue: LintIssue) -> None:
         """Fix source count mismatch in frontmatter.
 
-        Handles both int (`sources: 1`) and list (`sources: []`, `sources: ["x"]`)
-        frontmatter formats. PageWriter writes the int form; older skill-generated
-        pages use the list form.
+        Handles both int (`sources: 1`) and inline list (`sources: []`,
+        `sources: ["x"]`) frontmatter formats. PageWriter writes the int form;
+        older skill-generated pages use the list form. Only the frontmatter is
+        edited, never body text.
         """
         page_path = self._find_page(issue.page)
         if not page_path:
@@ -309,64 +353,61 @@ class WikiLinter:
         text = page_path.read_text(encoding="utf-8")
         body = self.page_writer.read_page_body(page_path)
 
-        sources_match = re.search(r"## Sources\n(.*?)(?:\n##|\Z)", body, re.DOTALL)
-        if not sources_match:
+        actual_count = _count_source_lines(body)
+        if actual_count is None:
             return
 
-        source_lines = [l for l in sources_match.group(1).strip().split("\n") if l.strip().startswith("-")]
-        actual_count = len(source_lines)
-
-        # Try int form first (sources: N), then list form (sources: [...])
-        new_text, n = re.subn(
-            r"(sources:\s*)\d+",
-            f"\\g<1>{actual_count}",
-            text,
-            count=1,
+        # Try int form first (sources: N), then inline list form (sources: [...])
+        new_text, n = _sub_in_frontmatter(
+            text, r"^sources:[ \t]*\d+[ \t]*$", f"sources: {actual_count}"
         )
         if n == 0:
-            new_text, n = re.subn(
-                r"^sources:\s*\[.*?\]\s*$",
-                f"sources: {actual_count}",
-                text,
-                count=1,
-                flags=re.MULTILINE,
+            new_text, n = _sub_in_frontmatter(
+                text, r"^sources:[ \t]*\[.*?\][ \t]*$", f"sources: {actual_count}"
             )
         if n > 0:
             _atomic_write(page_path, new_text)
             issue.fixed = True
 
     def _fix_confidence_upgrade(self, issue: LintIssue) -> None:
-        """Upgrade confidence from low to medium."""
+        """Upgrade confidence from low to medium (frontmatter only)."""
         page_path = self._find_page(issue.page)
         if not page_path:
             return
 
         text = page_path.read_text(encoding="utf-8")
-        text = re.sub(
-            r"(confidence:\s*)low",
-            "\\g<1>medium",
-            text,
-            count=1,
+        new_text, n = _sub_in_frontmatter(
+            text, r"^(confidence:[ \t]*)['\"]?low['\"]?[ \t]*$", r"\g<1>medium"
         )
-        _atomic_write(page_path, text)
-        issue.fixed = True
+        if n > 0:
+            _atomic_write(page_path, new_text)
+            issue.fixed = True
 
-    def _fix_updated(self, issue: LintIssue) -> None:
-        """Add missing updated to frontmatter."""
-        from datetime import date
+    def _fix_missing_date_field(self, issue: LintIssue) -> None:
+        """Add a missing `created` or `last_updated` date to the frontmatter."""
         page_path = self._find_page(issue.page)
         if not page_path:
             return
 
         text = page_path.read_text(encoding="utf-8")
-        # Insert last_updated before the closing ---
-        text = re.sub(
-            r"\n---\n",
-            f"\nupdated: {date.today().isoformat()}\n---\n",
-            text,
-            count=1,
-        )
-        _atomic_write(page_path, text)
+        match = _FRONTMATTER_RE.match(text)
+        if not match:
+            return
+
+        value = date.today().isoformat()
+        if issue.field_name == "created":
+            # Best available creation date is the last update date, if any
+            metadata = self.page_writer.read_page_metadata(page_path)
+            if metadata and metadata.last_updated:
+                value = metadata.last_updated
+        elif issue.field_name != "last_updated":
+            return
+
+        fm_text = match.group(1)
+        if re.search(rf"^{re.escape(issue.field_name)}:", fm_text, re.MULTILINE):
+            return
+        new_fm = fm_text.rstrip("\n") + f"\n{issue.field_name}: '{value}'"
+        _atomic_write(page_path, text[:match.start(1)] + new_fm + text[match.end(1):])
         issue.fixed = True
 
     def _find_page(self, slug: str) -> Optional[Path]:

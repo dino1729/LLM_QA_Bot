@@ -1,6 +1,6 @@
 import logging
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from pyowm import OWM
@@ -31,6 +31,25 @@ def get_weather_location() -> str:
     return config.pyowm_city_name or "Unknown"
 
 
+def _forecast_local_date(fc) -> date:
+    """Return the forecast interval's calendar date in local time.
+
+    PyOWM reports reference times as UTC-aware datetimes. Comparing their
+    ``.date()`` with a local "today" shifts the today/tomorrow buckets by the
+    UTC offset, so convert first. A per-interval ``utc_offset`` (seconds, when
+    PyOWM provides one) wins; otherwise use the host's local timezone. Naive
+    datetimes are assumed to already be local.
+    """
+    fc_time = fc.reference_time('date')
+    offset = getattr(fc, 'utc_offset', None)
+    if fc_time.tzinfo is not None:
+        if isinstance(offset, int) and not isinstance(offset, bool):
+            fc_time = fc_time.astimezone(timezone(timedelta(seconds=offset)))
+        else:
+            fc_time = fc_time.astimezone()
+    return fc_time.date()
+
+
 def _aggregate_daily_from_3h_forecasts(forecasts: List, target_date: datetime.date) -> Optional[Dict[str, Any]]:
     """
     Aggregate 3-hour forecast intervals into daily high/low/status/precip.
@@ -49,8 +68,7 @@ def _aggregate_daily_from_3h_forecasts(forecasts: List, target_date: datetime.da
     
     for fc in forecasts:
         try:
-            fc_time = fc.reference_time('date')
-            if fc_time.date() == target_date:
+            if _forecast_local_date(fc) == target_date:
                 temp_data = fc.temperature('celsius')
                 temps.append(temp_data.get('temp', temp_data.get('day')))
                 statuses.append(fc.detailed_status)

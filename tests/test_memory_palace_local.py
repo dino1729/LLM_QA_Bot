@@ -3,12 +3,11 @@ Unit tests for helper_functions/memory_palace_local.py
 Tests for local memory palace storage and retrieval (SimpleVectorStore-based)
 """
 import pytest
-import os
-import shutil
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import Mock, patch
 from helper_functions.vector_store import SimpleVectorStore, Document
 from helper_functions.memory_palace_local import (
     save_memory,
+    save_source_copy,
     search_memories,
     reset_memory_palace,
     get_memory_palace_index_dir,
@@ -32,6 +31,9 @@ def mock_get_client():
     with patch("helper_functions.memory_palace_local.get_client") as mock_gc:
         mock_client = Mock()
         mock_client.get_embedding.return_value = [0.1] * 1536
+        mock_client.get_embeddings.side_effect = (
+            lambda texts, input_type="passage": [[0.1] * 1536 for _ in texts]
+        )
         mock_client.stream_chat_completion.return_value = iter(["chunk1", "chunk2"])
         mock_gc.return_value = mock_client
         yield mock_gc
@@ -161,12 +163,107 @@ class TestSaveMemory:
                 assert status == "Saved to Memory Palace"
 
 
+class TestSaveSourceCopy:
+    def test_identical_source_copy_is_idempotent(self, temp_memory_root, mock_get_client):
+        with patch("helper_functions.memory_palace_local.config") as mock_config:
+            mock_config.litellm_embedding = "test-embed-model"
+            source_ref = "https://example.com/source"
+            content = "A complete sentence about durable systems. " * 200
+
+            first = save_source_copy(
+                title="Complete Source",
+                content=content,
+                source_type="article",
+                source_ref=source_ref,
+                chunk_size=500,
+                overlap=50,
+            )
+            second = save_source_copy(
+                title="Complete Source",
+                content=content,
+                source_type="article",
+                source_ref=source_ref,
+                chunk_size=500,
+                overlap=50,
+            )
+
+            index_dir = temp_memory_root / "litellm__test-embed-model"
+            store = SimpleVectorStore(str(index_dir))
+            source_docs = [
+                data
+                for data in store.docs.values()
+                if data["metadata"].get("source_ref") == source_ref
+            ]
+
+            assert first.startswith("Saved complete source")
+            assert second == "Source already saved (unchanged)"
+            assert source_docs
+            assert len(source_docs) == source_docs[0]["metadata"]["chunk_count"]
+
+
+    def test_source_copy_replacement_keeps_memory_docs_for_same_url(
+        self, temp_memory_root, mock_get_client
+    ):
+        """Regression: re-saving a changed source deleted save_memory docs for the URL."""
+        with patch("helper_functions.memory_palace_local.config") as mock_config:
+            mock_config.litellm_embedding = "test-embed-model"
+            source_ref = "https://example.com/source"
+            save_memory(
+                title="Summary",
+                content="A short summary of the source.",
+                source_type="article",
+                source_ref=source_ref,
+                model_name="LITELLM",
+            )
+            for version in ("first version. ", "second version. "):
+                save_source_copy(
+                    title="Complete Source",
+                    content=version * 100,
+                    source_type="article",
+                    source_ref=source_ref,
+                    chunk_size=500,
+                    overlap=50,
+                )
+
+            store = SimpleVectorStore(str(temp_memory_root / "litellm__test-embed-model"))
+            by_type = {}
+            for data in store.docs.values():
+                by_type.setdefault(data["metadata"]["type"], []).append(data)
+
+            assert len(by_type["memory"]) == 1
+            assert all("second version" in d["text"] for d in by_type["source_copy"])
+            assert len(by_type["source_copy"]) == by_type["source_copy"][0]["metadata"]["chunk_count"]
+
+    def test_memory_doc_with_matching_hash_does_not_block_source_copy(
+        self, temp_memory_root, mock_get_client
+    ):
+        with patch("helper_functions.memory_palace_local.config") as mock_config:
+            mock_config.litellm_embedding = "test-embed-model"
+            index_dir = temp_memory_root / "litellm__test-embed-model"
+            import hashlib
+            content = "Durable systems need slack. " * 50
+            normalized = content.strip()
+            SimpleVectorStore(str(index_dir)).insert(Document(
+                text="memory",
+                metadata={
+                    "type": "memory",
+                    "source_ref": "https://example.com/x",
+                    "content_hash": hashlib.sha256(normalized.encode()).hexdigest(),
+                },
+                doc_id="m1",
+            ))
+            status = save_source_copy(
+                title="T", content=content, source_type="article",
+                source_ref="https://example.com/x", chunk_size=500, overlap=50,
+            )
+            assert status.startswith("Saved complete source")
+
+
 class TestSearchMemories:
     """Tests for search_memories() function - uses test placeholder model names"""
 
     def test_search_memories(self, temp_memory_root, mock_get_client, mock_vector_store):
         """Test basic memory search"""
-        from helper_functions.vector_store import RetrievalResult
 
         with patch("helper_functions.memory_palace_local.config") as mock_config:
             mock_config.litellm_embedding = "test-embed-model"
@@ -196,6 +293,20 @@ class TestSearchMemories:
             results = search_memories("AI", "LITELLM:test-model")
 
             assert results == []
+
+    def test_search_memories_lock_file_only_counts_as_empty(self, temp_memory_root):
+        """Regression: vector_store.lock made os.listdir()-based empty checks fail."""
+        with patch("helper_functions.memory_palace_local.config") as mock_config, \
+                patch("helper_functions.memory_palace_local.get_client") as mock_gc:
+            mock_config.litellm_embedding = "test-embed-model"
+            index_dir = temp_memory_root / "litellm__test-embed-model"
+            index_dir.mkdir(parents=True)
+            (index_dir / "vector_store.lock").write_text("")
+
+            assert search_memories("AI", "LITELLM:test-model") == []
+            with pytest.raises(ValueError, match="empty"):
+                prepare_memory_stream("q", [], "LITELLM:test-model")
+            mock_gc.assert_not_called()
 
     def test_search_memories_custom_top_k(self, temp_memory_root, mock_get_client, mock_vector_store):
         """Test search with custom top_k parameter"""
@@ -274,6 +385,42 @@ class TestPrepareMemoryStream:
             # The mock client's stream_chat_completion should have been called
             mock_client = mock_get_client.return_value
             mock_client.stream_chat_completion.assert_called_once()
+
+    def test_prepare_memory_stream_truncates_large_chunks_and_uses_history(
+        self, temp_memory_root, mock_get_client, mock_vector_store
+    ):
+        """Regression: a 6000-char source chunk exceeded max_input_size and emptied context."""
+        with patch("helper_functions.memory_palace_local.config") as mock_config:
+            mock_config.litellm_embedding = "test-embed-model"
+            mock_config.temperature = 0.7
+            mock_config.max_tokens = 1000
+            mock_config.max_input_size = 4096
+            mock_config.memory_palace_context_chars = 8000
+            mock_config.memory_palace_history_turns = 1
+            index_dir = temp_memory_root / "litellm__test-embed-model"
+            index_dir.mkdir(parents=True)
+            (index_dir / "vector_store.json").write_text("{}")
+
+            first, second = Mock(), Mock()
+            first.text = "A" * 6000
+            second.text = "B" * 6000
+            mock_vector_store.return_value.search.return_value = [first, second]
+
+            prepare_memory_stream(
+                message="What do I know?",
+                history=[["old question", "old answer"], ["recent question", "recent answer"]],
+                model_name="LITELLM:test-model",
+            )
+
+            messages = mock_get_client.return_value.stream_chat_completion.call_args.kwargs["messages"]
+            assert messages[:2] == [
+                {"role": "user", "content": "recent question"},
+                {"role": "assistant", "content": "recent answer"},
+            ]
+            prompt = messages[-1]["content"]
+            assert "A" * 6000 in prompt
+            assert 0 < prompt.count("B") < 6000
+            assert "What do I know?" in prompt
 
     def test_prepare_memory_stream_empty_palace(self, temp_memory_root):
         """Test prepare_memory_stream raises error when palace is empty"""

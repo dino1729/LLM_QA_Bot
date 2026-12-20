@@ -163,7 +163,6 @@ pytest tests/ --cov=helper_functions --cov-report=html
 3. ✅ Test error handling and edge cases (~1-2 hours)
 
 ### Additional Coverage (for Sections 5-15)
-- Section 5: Chat Gita (2 functions)
 - Section 6: Food Planner (1 function)
 - Section 7: GPT Image Tool (13 functions)
 - Section 8: Trip Planner (1 function)

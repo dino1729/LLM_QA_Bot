@@ -13,12 +13,14 @@ import logging
 import os
 import random
 import re
+import tempfile
 import uuid
 from datetime import datetime, timedelta
 from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from filelock import FileLock
 from pydantic import BaseModel, Field
 
 from config import config
@@ -92,6 +94,10 @@ class LessonMetadata(BaseModel):
     category: LessonCategory
     created_at: datetime = Field(default_factory=datetime.now)
     source: str = "telegram"  # telegram, migration, manual
+    source_title: str = ""
+    source_ref: str = ""
+    source_type: str = ""
+    source_locator: str = ""
     original_input: str  # User's raw input before distillation
     distilled_by_model: str  # Model used for distillation
     tags: List[str] = Field(default_factory=list)
@@ -654,6 +660,10 @@ class MemoryPalaceDB:
                     category=category,
                     created_at=created_at,
                     source=meta.get("source", "unknown"),
+                    source_title=meta.get("source_title", ""),
+                    source_ref=meta.get("source_ref", ""),
+                    source_type=meta.get("source_type", ""),
+                    source_locator=meta.get("source_locator", ""),
                     original_input=meta.get("original_input", ""),
                     distilled_by_model=meta.get("distilled_by_model", "unknown"),
                     tags=tags,
@@ -674,6 +684,10 @@ class MemoryPalaceDB:
                 "category": lesson.metadata.category if isinstance(lesson.metadata.category, str) else lesson.metadata.category.value,
                 "created_at": lesson.metadata.created_at.isoformat(),
                 "source": lesson.metadata.source,
+                "source_title": lesson.metadata.source_title,
+                "source_ref": lesson.metadata.source_ref,
+                "source_type": lesson.metadata.source_type,
+                "source_locator": lesson.metadata.source_locator,
                 "original_input": lesson.metadata.original_input,
                 "distilled_by_model": lesson.metadata.distilled_by_model,
                 "tags": ",".join(lesson.metadata.tags),
@@ -685,14 +699,7 @@ class MemoryPalaceDB:
 
     def _insert_lesson(self, lesson: Lesson, persist: bool = True) -> str:
         """Insert or overwrite a lesson by ID."""
-        doc = self._lesson_to_document(lesson)
-        try:
-            self._store.insert(doc, persist=persist)
-        except TypeError:
-            # Backwards compatibility in case insert() signature lacks persist.
-            self._store.insert(doc)
-            if not persist:
-                logger.warning("Vector store insert() does not support deferred persistence")
+        self._store.insert(self._lesson_to_document(lesson), persist=persist)
         return lesson.id
 
     def add_lesson(self, lesson: Lesson) -> str:
@@ -713,6 +720,22 @@ class MemoryPalaceDB:
         self._insert_lesson(lesson, persist=True)
         logger.info(f"Added lesson {lesson.id[:8]}... to Memory Palace (category: {lesson.metadata.category})")
         return lesson.id
+
+    def add_lessons(self, lessons: List[Lesson]) -> List[str]:
+        """Validate and atomically add a batch of lessons."""
+        if not lessons:
+            return []
+        for lesson in lessons:
+            meaningful, reason = is_meaningful_lesson_text(lesson.distilled_text)
+            if not meaningful:
+                raise ValueError(
+                    f"Refusing to store non-meaningful lesson text ({reason}): "
+                    f"{lesson.distilled_text!r}"
+                )
+        documents = [self._lesson_to_document(lesson) for lesson in lessons]
+        self._store.insert_many(documents)
+        logger.info("Added %s lessons to Memory Palace in one batch", len(lessons))
+        return [lesson.id for lesson in lessons]
 
     def persist(self):
         """Persist store state to disk."""
@@ -775,17 +798,35 @@ class MemoryPalaceDB:
 
         return random.choice(eligible) if eligible else None
 
-    def mark_as_shown(self, lesson_id: str):
-        """Mark a lesson as shown for recency tracking."""
-        history = self._load_shown_history()
-        history.append({
-            "id": lesson_id,
-            "shown_at": datetime.now().isoformat()
-        })
-
+    def _shown_history_lock(self) -> FileLock:
         self.shown_history_file.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.shown_history_file, "w") as f:
-            json.dump(history, f, indent=2)
+        return FileLock(str(self.shown_history_file) + ".lock")
+
+    def mark_as_shown(self, lesson_id: str):
+        """Mark a lesson as shown for recency tracking.
+
+        The bot and the newsletter both append here, so the read-modify-write
+        runs under a cross-process lock and the file is replaced atomically.
+        """
+        with self._shown_history_lock():
+            history = self._load_shown_history()
+            history.append({
+                "id": lesson_id,
+                "shown_at": datetime.now().isoformat()
+            })
+            fd, tmp_path = tempfile.mkstemp(
+                dir=str(self.shown_history_file.parent), suffix=".tmp"
+            )
+            try:
+                with os.fdopen(fd, "w") as f:
+                    json.dump(history, f, indent=2)
+                os.replace(tmp_path, self.shown_history_file)
+            except Exception:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
 
     def _load_shown_history(self) -> List[Dict]:
         """Load the shown history from file."""
@@ -815,8 +856,9 @@ class MemoryPalaceDB:
 
     def _reset_shown_history(self):
         """Reset the shown history when all lessons have been shown."""
-        if self.shown_history_file.exists():
-            self.shown_history_file.unlink()
+        with self._shown_history_lock():
+            if self.shown_history_file.exists():
+                self.shown_history_file.unlink()
         logger.info("Reset Memory Palace shown history")
 
     def get_all_lessons(
@@ -935,6 +977,10 @@ class MemoryPalaceDB:
                 category=LessonCategory(category_value),
                 created_at=lesson.metadata.created_at,
                 source=lesson.metadata.source,
+                source_title=lesson.metadata.source_title,
+                source_ref=lesson.metadata.source_ref,
+                source_type=lesson.metadata.source_type,
+                source_locator=lesson.metadata.source_locator,
                 original_input=lesson.metadata.original_input,
                 distilled_by_model=rewritten_by_model,
                 tags=merged_tags,
@@ -958,7 +1004,7 @@ class MemoryPalaceDB:
         if self._store is None:
             return 0
         count = 0
-        for data in self._store._documents.values():
+        for data in self._store.docs.values():
             is_forgotten = data.get("metadata", {}).get("is_forgotten", False)
             if isinstance(is_forgotten, str):
                 is_forgotten = is_forgotten.lower() == "true"
@@ -991,42 +1037,22 @@ class MemoryPalaceDB:
             return False
 
         try:
-            for doc_id, data in self._store._documents.items():
+            for doc_id, data in self._store.docs.items():
                 meta = data.get("metadata", {})
                 if meta.get("id") == lesson_id:
-                    meta["is_forgotten"] = True
-                    meta["forgotten_at"] = datetime.now().isoformat()
-                    self._store.persist()
+                    self._store.update_metadata(
+                        doc_id,
+                        {
+                            "is_forgotten": True,
+                            "forgotten_at": datetime.now().isoformat(),
+                        },
+                    )
                     logger.info(f"Marked lesson {lesson_id[:8]}... as forgotten")
                     return True
             return False
         except Exception as e:
             logger.error(f"Error marking lesson as forgotten: {e}")
             return False
-
-    def restore_forgotten(self, lesson_id: str) -> bool:
-        """Restore a forgotten lesson."""
-        if self._store is None:
-            return False
-
-        try:
-            for doc_id, data in self._store._documents.items():
-                meta = data.get("metadata", {})
-                if meta.get("id") == lesson_id:
-                    meta["is_forgotten"] = False
-                    meta["forgotten_at"] = None
-                    self._store.persist()
-                    logger.info(f"Restored forgotten lesson {lesson_id[:8]}...")
-                    return True
-            return False
-        except Exception as e:
-            logger.error(f"Error restoring forgotten lesson: {e}")
-            return False
-
-    def get_forgotten_lessons(self) -> List[Lesson]:
-        """Get all forgotten lessons (for potential recovery)."""
-        all_lessons = self.get_all_lessons(include_forgotten=True)
-        return [l for l in all_lessons if l.metadata.is_forgotten]
 
     def get_few_shot_examples(self, count: int = 3) -> List[str]:
         """Get random lessons as few-shot examples for style consistency."""

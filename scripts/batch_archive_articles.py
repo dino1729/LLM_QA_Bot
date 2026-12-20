@@ -232,17 +232,17 @@ class RobustProgressTracker:
             eta_str = "calculating..."
 
         lines = []
-        lines.append(f"# Knowledge Archive - Batch Progress Tracker")
+        lines.append("# Knowledge Archive - Batch Progress Tracker")
         lines.append(f"# Last updated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
         lines.append(f"# Started: {self.started_at.strftime('%Y-%m-%d %H:%M:%S')}")
         lines.append(f"# Runtime: {runtime_str}")
-        lines.append(f"#")
+        lines.append("#")
         lines.append(f"# Progress: {done_count + failed_count}/{total} ({pending_count} pending)")
         lines.append(f"#   Success: {len(self.done_success)}")
         lines.append(f"#   Duplicate: {len(self.done_duplicate)}")
         lines.append(f"#   Too Short: {len(self.done_short)}")
         lines.append(f"#   Failed: {failed_count}")
-        lines.append(f"#")
+        lines.append("#")
         lines.append(f"# Rate: {rate_per_hour:.1f}/hour | ETA: {eta_str}")
         lines.append(f"# Total retries: {self.total_retries}")
         lines.append("")
@@ -363,21 +363,31 @@ def scrape_with_retry(
     url: str,
     max_retries: int = 3,
     base_delay: float = 30.0,
-    tracker: Optional[RobustProgressTracker] = None
+    tracker: Optional[RobustProgressTracker] = None,
+    stats: Optional[Dict[str, Any]] = None,
 ) -> Optional[Any]:
     """
     Scrape article with exponential backoff retry logic.
+
+    scrape_article() signals failure by returning None rather than raising, so
+    a None result counts as a failed attempt and is retried.
 
     Args:
         url: URL to scrape
         max_retries: Maximum retry attempts
         base_delay: Base delay between retries (exponential backoff)
         tracker: Progress tracker for retry counting
+        stats: Optional dict that receives "attempts" (scrape calls actually
+            made) and "error" (last failure reason)
 
     Returns:
         ScrapedContent or None if all retries failed
     """
     last_error = "Unknown error"
+    if stats is None:
+        stats = {}
+    stats["attempts"] = 0
+    stats["error"] = None
 
     for attempt in range(max_retries + 1):
         if shutdown_requested:
@@ -387,10 +397,15 @@ def scrape_with_retry(
             # Check connection before attempting
             if not check_internet_connection():
                 if not wait_for_connection():
+                    stats["error"] = "Connection not restored"
                     return None
 
+            stats["attempts"] = attempt + 1
             result = scrape_article(url)
-            return result
+            if result is not None:
+                return result
+            last_error = "Scraper returned no content"
+            logger.warning(f"No content scraped from {url} (attempt {attempt + 1}/{max_retries + 1})")
 
         except requests.exceptions.Timeout as e:
             last_error = f"Timeout: {e}"
@@ -402,6 +417,7 @@ def scrape_with_retry(
 
             # Wait for connection to be restored
             if not wait_for_connection():
+                stats["error"] = last_error
                 return None
 
         except requests.exceptions.RequestException as e:
@@ -426,7 +442,8 @@ def scrape_with_retry(
                     return None
                 time.sleep(min(5, sleep_until - time.time()))
 
-    logger.error(f"All {max_retries + 1} scrape attempts failed for {url}: {last_error}")
+    stats["error"] = last_error
+    logger.error(f"All {stats['attempts']} scrape attempts failed for {url}: {last_error}")
     return None
 
 
@@ -606,20 +623,24 @@ def archive_batch_robust(
         if verbose:
             logger.info(f"[{i+1}/{len(urls)}] Scraping: {url}")
 
-        scraped = scrape_with_retry(url, max_retries=max_retries, tracker=tracker)
+        scrape_stats: Dict[str, Any] = {}
+        scraped = scrape_with_retry(url, max_retries=max_retries, tracker=tracker, stats=scrape_stats)
 
         if shutdown_requested:
             break
 
         if scraped is None:
+            attempts = scrape_stats.get("attempts", 0)
+            error = f"All scrape attempts failed: {scrape_stats.get('error') or 'unknown error'}"
             entry_report["status"] = "failed_scrape"
-            entry_report["error"] = "All scrape attempts failed"
+            entry_report["error"] = error
+            entry_report["attempts"] = attempts
             report["failed_scrape"] += 1
             report["entries"].append(entry_report)
             if tracker:
-                tracker.mark_failed_scrape(url, "All scrape attempts failed", max_retries)
+                tracker.mark_failed_scrape(url, error, max(attempts - 1, 0))
             if verbose:
-                logger.error(f"  FAILED: Could not scrape content after {max_retries + 1} attempts")
+                logger.error(f"  FAILED: Could not scrape content after {attempts} attempts")
             continue
 
         if scraped.word_count < min_word_count:
@@ -636,7 +657,7 @@ def archive_batch_robust(
         if scraped.used_archive_org:
             report["archive_org_fallbacks"] += 1
             if verbose:
-                logger.info(f"  Note: Using Archive.org fallback")
+                logger.info("  Note: Using Archive.org fallback")
 
         # Process with LLM with retry
         entry = process_with_retry(
@@ -813,7 +834,7 @@ Features:
     if args.track:
         print(f"  Progress file: {args.track}")
     if args.resume:
-        print(f"  Resume mode:   YES")
+        print("  Resume mode:   YES")
     print()
 
     # Estimate time
@@ -874,7 +895,7 @@ Features:
         pending = len(tracker.get_pending_urls())
         if pending > 0:
             print(f"  Remaining: {pending} URLs pending")
-            print(f"  Run with --resume to continue")
+            print("  Run with --resume to continue")
             print()
 
     # Output report

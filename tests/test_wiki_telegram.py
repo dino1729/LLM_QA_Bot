@@ -1,7 +1,5 @@
 """Tests for wiki.telegram_commands and EDITH integration hooks."""
-import json
 import pytest
-from pathlib import Path
 from unittest.mock import MagicMock, patch, AsyncMock
 
 from wiki.telegram_commands import (
@@ -11,7 +9,6 @@ from wiki.telegram_commands import (
     trigger_wiki_ingest,
     trigger_wiki_auto_file,
 )
-from wiki.page_writer import PageWriter
 
 
 CONCEPT_PAGE = """---
@@ -207,3 +204,85 @@ class TestTriggerWikiAutoFile:
         mock_get_builder.return_value = None
         # Should not raise
         trigger_wiki_auto_file("q", "a", ["s1", "s2", "s3"])
+
+
+class TestAutoFileNotification:
+    @patch("wiki.get_wiki_builder")
+    def test_notification_sent_on_loop_from_worker_thread(self, mock_get_builder):
+        import asyncio
+
+        mock_builder = MagicMock()
+        mock_builder.process_answer.return_value = MagicMock(success=True, pages_created=["compound-interest"])
+        mock_get_builder.return_value = mock_builder
+        send = AsyncMock()
+
+        async def run():
+            loop = asyncio.get_running_loop()
+            await asyncio.to_thread(
+                trigger_wiki_auto_file, "q", "a", ["s1", "s2", "s3"], send, 42, loop=loop
+            )
+            # The worker schedules the send with run_coroutine_threadsafe; wait
+            # for it on this loop instead of assuming a fixed number of ticks.
+            for _ in range(200):
+                if send.await_count:
+                    break
+                await asyncio.sleep(0.01)
+
+        asyncio.run(run())
+        send.assert_awaited_once_with(chat_id=42, text="Filed new wiki page: Compound Interest")
+
+    @patch("wiki.get_wiki_builder")
+    def test_notification_skipped_without_loop(self, mock_get_builder):
+        mock_builder = MagicMock()
+        mock_builder.process_answer.return_value = MagicMock(success=True, pages_created=["x"])
+        mock_get_builder.return_value = mock_builder
+        send = AsyncMock()
+
+        trigger_wiki_auto_file("q", "a", ["s1", "s2", "s3"], send, 42)
+
+        send.assert_not_called()
+
+    @patch("wiki.get_wiki_builder")
+    def test_ingest_accepts_loop_keyword(self, mock_get_builder):
+        mock_builder = MagicMock()
+        mock_builder.process_ingest.return_value = MagicMock(success=True, pages_created=[], pages_updated=[])
+        mock_get_builder.return_value = mock_builder
+        trigger_wiki_ingest({"text": "t"}, "ingest_link", loop=None)
+        mock_builder.process_ingest.assert_called_once()
+
+
+class TestCommandsWithoutMessage:
+    @pytest.mark.parametrize("name", ["wiki_command", "lint_command", "wikistats_command"])
+    def test_edited_message_update_does_not_crash(self, name):
+        import asyncio
+        import wiki.telegram_commands as tc
+
+        update = MagicMock()
+        update.message = None
+        update.effective_message = None
+        asyncio.run(getattr(tc, name)(update, MagicMock()))
+
+    def test_lint_replies_via_effective_message(self):
+        import asyncio
+        import wiki.telegram_commands as tc
+
+        message = MagicMock()
+        message.reply_text = AsyncMock()
+        update = MagicMock()
+        update.message = None
+        update.effective_message = message
+        with patch.object(tc, "_run_lint", return_value="report"):
+            asyncio.run(tc.lint_command(update, MagicMock()))
+        assert message.reply_text.await_count == 2
+
+
+class TestSearchMalformedFrontmatter:
+    def test_numeric_tags_and_titles_do_not_crash(self, tmp_path):
+        vault = tmp_path / "vault"
+        (vault / "wiki" / "concepts").mkdir(parents=True)
+        (vault / "wiki" / "concepts" / "year.md").write_text(
+            "---\ntitle: 1984\ntags: [ai, 2024]\ncategory: 7\n---\n# 1984\n\n## Core Idea\nOrwell.\n"
+        )
+        with patch("wiki.telegram_commands._get_vault_root", return_value=vault):
+            results = _search_wiki_pages("2024")
+        assert results and results[0][0] == "1984"

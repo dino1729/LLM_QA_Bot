@@ -1,10 +1,9 @@
 """Tests for wiki.rate_limiter - RateLimiter and token buckets."""
 import threading
-import time
 
 import pytest
 
-from wiki.rate_limiter import ModelRateLimit, RateLimiter, RateLimitTimeout, _TokenBucket
+from wiki.rate_limiter import RateLimiter, _TokenBucket
 
 
 class TestTokenBucket:
@@ -54,3 +53,36 @@ class TestRateLimiter:
         # Both should work independently
         assert limiter.acquire_with_timeout("model-a", 100)
         assert limiter.acquire_with_timeout("model-b", 100)
+
+
+class TestRateLimiterEdgeCases:
+    def test_cost_above_capacity_is_clamped(self):
+        bucket = _TokenBucket(capacity=100.0, refill_rate=1.0)
+        assert bucket.acquire(10_000.0, timeout_seconds=0.1)
+
+    def test_large_estimate_succeeds_with_full_bucket(self):
+        limiter = RateLimiter({"m": {"requests_per_minute": 60, "tokens_per_minute": 1000}})
+        assert limiter.acquire_with_timeout("m", 50_000, timeout_seconds=0.1)
+
+    def test_token_timeout_returns_request_slot(self):
+        limiter = RateLimiter({"m": {"requests_per_minute": 1, "tokens_per_minute": 100}})
+        limiter._token_buckets["m"].tokens = 0.0
+        limiter._token_buckets["m"].refill_rate = 0.001
+        assert not limiter.acquire_with_timeout("m", 50, timeout_seconds=0.1)
+        # The request slot was handed back, so the request bucket is still full
+        assert limiter._request_buckets["m"].tokens == pytest.approx(1.0, abs=0.01)
+
+    def test_threaded_acquire_never_overdraws(self):
+        bucket = _TokenBucket(capacity=10.0, refill_rate=0.001)
+        results = []
+
+        def worker():
+            results.append(bucket.acquire(1.0, timeout_seconds=0.2))
+
+        threads = [threading.Thread(target=worker) for _ in range(20)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert results.count(True) == 10
+        assert bucket.tokens >= 0

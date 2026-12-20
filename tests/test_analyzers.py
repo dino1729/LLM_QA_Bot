@@ -5,7 +5,7 @@ Tests for content analysis functions for files, videos, articles, and media
 import importlib
 import os
 import pytest
-from unittest.mock import Mock, MagicMock, patch, mock_open
+from unittest.mock import Mock, patch
 
 # Temporarily patch get_client only during module import to prevent the
 # module-level get_client() call from failing when config has empty provider
@@ -41,22 +41,29 @@ class TestClearAllFiles:
         analyzers.clearallfiles()
         assert len(os.listdir(temp_upload_folder)) == 0
 
-    def test_clearallfiles_with_subdirectories(self, temp_upload_folder, temp_vector_folder,
-                                               temp_summary_folder, monkeypatch):
-        """Test clearing folder with subdirectories"""
+    def test_clearallfiles_keeps_other_features_uploads(self, temp_upload_folder, temp_vector_folder,
+                                                       temp_summary_folder, monkeypatch):
+        """Subdirectories of UPLOAD_FOLDER (e.g. Image Studio uploads) must survive a reset"""
         monkeypatch.setattr(analyzers, 'UPLOAD_FOLDER', temp_upload_folder)
         monkeypatch.setattr(analyzers, 'VECTOR_FOLDER', temp_vector_folder)
         monkeypatch.setattr(analyzers, 'SUMMARY_FOLDER', temp_summary_folder)
-        # Create subdirectory with files
-        subdir = os.path.join(temp_upload_folder, "subdir")
-        os.makedirs(subdir)
-        with open(os.path.join(subdir, "test.txt"), "w") as f:
-            f.write("test content")
-        
+        uploads = os.path.join(temp_upload_folder, "uploads")
+        os.makedirs(uploads)
+        image_upload = os.path.join(uploads, "photo.png")
+        with open(image_upload, "w") as f:
+            f.write("image bytes")
+        with open(os.path.join(temp_upload_folder, "article.txt"), "w") as f:
+            f.write("analyzer upload")
+        nested_vector = os.path.join(temp_vector_folder, "nested")
+        os.makedirs(nested_vector)
+        with open(os.path.join(nested_vector, "vector_store.json"), "w") as f:
+            f.write("{}")
+
         analyzers.clearallfiles()
-        # Files should be removed, but empty subdirectory may remain
-        for root, dirs, files in os.walk(temp_upload_folder):
-            assert len(files) == 0
+
+        assert os.path.exists(image_upload)
+        assert not os.path.exists(os.path.join(temp_upload_folder, "article.txt"))
+        assert not os.path.exists(os.path.join(nested_vector, "vector_store.json"))
 
 
 class TestFileFormatValidityCheck:
@@ -68,9 +75,21 @@ class TestFileFormatValidityCheck:
         file.name = "test.pdf"
         assert analyzers.fileformatvaliditycheck([file]) is True
     
-    def test_valid_multiple_files(self, mock_files_valid):
-        """Test with multiple valid files"""
-        assert analyzers.fileformatvaliditycheck(mock_files_valid) is True
+    def test_valid_multiple_files(self):
+        """Documents and transcribable audio are accepted"""
+        files = []
+        for ext in ["pdf", "txt", "docx", "md", "mp3", "m4a", "wav"]:
+            file = Mock()
+            file.name = f"test.{ext}"
+            files.append(file)
+        assert analyzers.fileformatvaliditycheck(files) is True
+
+    def test_images_are_rejected(self):
+        """Images cannot be indexed as text, so they are rejected up front"""
+        for ext in ["png", "jpg", "jpeg"]:
+            file = Mock()
+            file.name = f"photo.{ext}"
+            assert analyzers.fileformatvaliditycheck([file]) is False
     
     def test_invalid_file_format(self):
         """Test with an invalid file format"""
@@ -396,55 +415,82 @@ class TestVideoDownloader:
 class TestProcessVideo:
     """Tests for process_video() function"""
     
+    @patch('helper_functions.analyzers.get_video_title', return_value="Video")
     @patch('helper_functions.analyzers.transcript_extractor')
     @patch('helper_functions.analyzers.extract_video_id')
     @patch('helper_functions.analyzers.build_index')
     @patch('helper_functions.analyzers.summary_generator')
     @patch('helper_functions.analyzers.example_generator')
     def test_process_video_with_transcript(self, mock_example, mock_summary, mock_build,
-                                          mock_extract_id, mock_transcript):
+                                          mock_extract_id, mock_transcript, mock_title):
         """Test processing video with available transcript"""
         mock_extract_id.return_value = "video_id"
         mock_transcript.return_value = True
         mock_summary.return_value = "Summary"
         mock_example.return_value = ["Q1?", "Q2?"]
         
-        result = analyzers.process_video("https://youtube.com/watch?v=test", False, False)
+        result = analyzers.process_video("https://youtube.com/watch?v=test", False)
         
         assert result[0] == "Youtube transcript downloaded and Index built successfully!"
         assert result[1] == "Summary"
         assert result[2] == ["Q1?", "Q2?"]
     
+    @patch('helper_functions.analyzers.get_video_title', return_value="Video")
     @patch('helper_functions.analyzers.transcript_extractor')
     @patch('helper_functions.analyzers.video_downloader')
+    @patch('helper_functions.analyzers.transcribe_media_file')
     @patch('helper_functions.analyzers.extract_video_id')
     @patch('helper_functions.analyzers.build_index')
     @patch('helper_functions.analyzers.summary_generator')
     @patch('helper_functions.analyzers.example_generator')
-    def test_process_video_without_transcript_nonlite(self, mock_example, mock_summary, 
-                                                      mock_build, mock_extract_id, 
-                                                      mock_download, mock_transcript):
-        """Test processing video without transcript in non-lite mode"""
+    def test_process_video_without_transcript_transcribes_audio(
+        self, mock_example, mock_summary, mock_build, mock_extract_id,
+        mock_transcribe, mock_download, mock_transcript, mock_title
+    ):
+        """Without a transcript the downloaded video is transcribed before indexing"""
         mock_extract_id.return_value = "video_id"
         mock_transcript.return_value = False
         mock_summary.return_value = "Summary"
         mock_example.return_value = ["Q1?", "Q2?"]
-        
-        result = analyzers.process_video("https://youtube.com/watch?v=test", False, False)
-        
+
+        manager = Mock()
+        manager.attach_mock(mock_transcribe, "transcribe")
+        manager.attach_mock(mock_build, "build")
+
+        result = analyzers.process_video("https://youtube.com/watch?v=test", False)
+
         mock_download.assert_called_once()
-        assert "Youtube video downloaded" in result[0]
-    
-    @patch('helper_functions.analyzers.transcript_extractor')
-    @patch('helper_functions.analyzers.extract_video_id')
-    def test_process_video_without_transcript_lite(self, mock_extract_id, mock_transcript):
-        """Test processing video without transcript in lite mode"""
-        mock_extract_id.return_value = "video_id"
-        mock_transcript.return_value = False
-        
-        result = analyzers.process_video("https://youtube.com/watch?v=test", False, True)
-        
-        assert "Youtube transcripts do not exist" in result[0]
+        mock_transcribe.assert_called_once_with("video.mp4", "video_transcript.txt")
+        assert [c[0] for c in manager.mock_calls] == ["transcribe", "build"]
+        assert "transcribed" in result[0]
+
+    @patch('helper_functions.analyzers.get_video_title', return_value="Video")
+    @patch('helper_functions.analyzers.transcript_extractor', return_value=False)
+    @patch('helper_functions.analyzers.video_downloader')
+    @patch('helper_functions.analyzers.transcribe_media_file', side_effect=ImportError("openai-whisper is not installed"))
+    @patch('helper_functions.analyzers.build_index')
+    def test_process_video_transcription_failure_skips_index(
+        self, mock_build, mock_transcribe, mock_download, mock_transcript, mock_title
+    ):
+        """A failed transcription must not index the raw video file"""
+        result = analyzers.process_video("https://youtube.com/watch?v=test", False)
+
+        mock_build.assert_not_called()
+        assert "Failed to download or transcribe video" in result[0]
+        assert result[1] is None
+
+    @patch('helper_functions.analyzers.get_video_title', return_value="Video")
+    @patch('helper_functions.analyzers.transcript_extractor', return_value=True)
+    @patch('helper_functions.analyzers.build_index')
+    @patch('helper_functions.analyzers.summary_generator', return_value="Summary")
+    @patch('helper_functions.analyzers.example_generator', return_value=[])
+    def test_process_video_passes_selected_model(self, mock_example, mock_summary, mock_build,
+                                                 mock_transcript, mock_title):
+        """The model picked in the UI drives summary and example generation"""
+        analyzers.process_video("https://youtube.com/watch?v=test", False, "LITELLM:test-model")
+
+        mock_summary.assert_called_once_with("LITELLM:test-model")
+        mock_example.assert_called_once_with("LITELLM:test-model")
 
 
 class TestAnalyzeYTVideo:
@@ -570,61 +616,26 @@ class TestAnalyzeFile:
         assert "Please upload a file" in result["message"]
 
 
-class TestDownloadAndParseArticle:
-    """Tests for download_and_parse_article() function"""
-    
-    @patch('helper_functions.analyzers.Article')
-    def test_download_and_parse_article_success(self, mock_article_class):
-        """Test successful article download and parse"""
-        mock_article = Mock()
-        mock_article.text = "This is a test article with more than 75 words. " * 10
-        mock_article_class.return_value = mock_article
-        
-        result = analyzers.download_and_parse_article("https://example.com/article")
-        assert result == mock_article
-    
-    @patch('helper_functions.analyzers.Article')
-    def test_download_and_parse_article_short(self, mock_article_class):
-        """Test with short article (< 75 words)"""
-        mock_article = Mock()
-        mock_article.text = "Short article"
-        mock_article_class.return_value = mock_article
-        
-        result = analyzers.download_and_parse_article("https://example.com/article")
-        assert result is None
-    
-    @patch('helper_functions.analyzers.Article')
-    def test_download_and_parse_article_error(self, mock_article_class):
-        """Test with download error"""
-        mock_article = Mock()
-        mock_article.download.side_effect = Exception("Download error")
-        mock_article_class.return_value = mock_article
-        
-        result = analyzers.download_and_parse_article("https://example.com/article")
-        assert result is None
+class TestFetchArticle:
+    """fetch_article() must go through the SSRF-safe link ingestion downloader."""
 
+    @patch('helper_functions.link_ingestion.scrape_public_article')
+    def test_fetch_article_uses_validated_downloader(self, mock_scrape):
+        scraped = Mock(content="word " * 100, word_count=100, title="T")
+        mock_scrape.return_value = scraped
+        assert analyzers.fetch_article("https://example.com/a") is scraped
+        mock_scrape.assert_called_once_with("https://example.com/a")
 
-class TestAlternativeArticleDownload:
-    """Tests for alternative_article_download() function"""
-    
-    @patch('helper_functions.analyzers.requests.get')
-    def test_alternative_article_download_success(self, mock_get):
-        """Test successful alternative article download"""
-        mock_response = Mock()
-        mock_response.content = b"<html><body><p>Article content</p></body></html>"
-        mock_get.return_value = mock_response
-        
-        result = analyzers.alternative_article_download("https://example.com/article")
-        assert result is not None
-        assert "Article content" in result
-    
-    @patch('helper_functions.analyzers.requests.get')
-    def test_alternative_article_download_timeout(self, mock_get):
-        """Test with timeout"""
-        mock_get.side_effect = Exception("Timeout")
-        
-        result = analyzers.alternative_article_download("https://example.com/article")
-        assert result is None
+    @patch('helper_functions.link_ingestion.scrape_public_article')
+    def test_fetch_article_rejects_private_redirects(self, mock_scrape):
+        from helper_functions.link_ingestion import LinkIngestionError
+        mock_scrape.side_effect = LinkIngestionError("Private or local-network links are not supported.")
+        assert analyzers.fetch_article("https://example.com/redirects-to-10.0.0.1") is None
+
+    @patch('helper_functions.link_ingestion.scrape_public_article')
+    def test_fetch_article_handles_unexpected_errors(self, mock_scrape):
+        mock_scrape.side_effect = RuntimeError("boom")
+        assert analyzers.fetch_article("https://example.com/a") is None
 
 
 class TestSaveArticleText:
@@ -647,55 +658,37 @@ class TestSaveArticleText:
 
 class TestProcessArticle:
     """Tests for process_article() function"""
-    
-    @patch('helper_functions.analyzers.download_and_parse_article')
+
+    @patch('helper_functions.analyzers.fetch_article')
     @patch('helper_functions.analyzers.save_article_text')
     @patch('helper_functions.analyzers.build_index')
     @patch('helper_functions.analyzers.summary_generator')
     @patch('helper_functions.analyzers.example_generator')
     def test_process_article_success(self, mock_example, mock_summary, mock_build,
-                                     mock_save, mock_download):
-        """Test successful article processing"""
-        mock_article = Mock()
-        mock_article.title = "Test Article"
-        mock_article.text = "Article text"
-        mock_download.return_value = mock_article
+                                     mock_save, mock_fetch):
+        mock_fetch.return_value = Mock(title="Test Article", content="word " * 100, word_count=100)
         mock_summary.return_value = "Summary"
         mock_example.return_value = ["Q1?", "Q2?"]
-        
+
         result = analyzers.process_article("https://example.com/article", False)
-        
+
         assert "Article downloaded" in result[0]
         assert result[1] == "Summary"
         assert result[3] == "Test Article"
-    
-    @patch('helper_functions.analyzers.download_and_parse_article')
-    @patch('helper_functions.analyzers.alternative_article_download')
-    @patch('helper_functions.analyzers.save_article_text')
+        mock_save.assert_called_once_with("word " * 100)
+
+    @patch('helper_functions.analyzers.fetch_article')
     @patch('helper_functions.analyzers.build_index')
-    @patch('helper_functions.analyzers.summary_generator')
-    @patch('helper_functions.analyzers.example_generator')
-    def test_process_article_fallback(self, mock_example, mock_summary, mock_build,
-                                      mock_save, mock_alt_download, mock_download):
-        """Test article processing with fallback method"""
-        mock_download.return_value = None
-        mock_alt_download.return_value = "Alternative article text"
-        mock_summary.return_value = "Summary"
-        mock_example.return_value = ["Q1?"]
-        
+    def test_process_article_too_short(self, mock_build, mock_fetch):
+        mock_fetch.return_value = Mock(title="T", content="Short", word_count=1)
         result = analyzers.process_article("https://example.com/article", False)
-        
-        assert "Article downloaded" in result[0]
-    
-    @patch('helper_functions.analyzers.download_and_parse_article')
-    @patch('helper_functions.analyzers.alternative_article_download')
-    def test_process_article_failed(self, mock_alt_download, mock_download):
-        """Test failed article processing"""
-        mock_download.return_value = None
-        mock_alt_download.return_value = None
-        
+        assert "Failed to download" in result[0]
+        mock_build.assert_not_called()
+
+    @patch('helper_functions.analyzers.fetch_article')
+    def test_process_article_failed(self, mock_fetch):
+        mock_fetch.return_value = None
         result = analyzers.process_article("https://example.com/article", False)
-        
         assert "Failed to download" in result[0]
 
 
@@ -799,6 +792,7 @@ class TestTranscribeAudioWithWhisper:
     def test_transcribe_audio_with_whisper(self, mock_load_model, temp_upload_folder, monkeypatch):
         """Test transcribe_audio_with_whisper with mocked whisper model"""
         monkeypatch.setattr(analyzers, 'UPLOAD_FOLDER', temp_upload_folder)
+        monkeypatch.setattr(analyzers.config, "whisper_model_name", "base", raising=False)
         
         # Create dummy audio file
         audio_path = os.path.join(temp_upload_folder, "audio.mp3")
@@ -892,3 +886,175 @@ class TestAnalyzeMedia:
         """Test analyzing with empty URL"""
         result = analyzers.analyze_media("", False)
         assert "Please enter a valid media URL" in result["message"]
+
+
+class TestExtractVideoIdVariants:
+    """Regression tests for URL shapes the old regex/split parser mishandled."""
+
+    @pytest.mark.parametrize("url", [
+        "https://youtu.be/dQw4w9WgXcQ?si=tracking123",
+        "https://youtu.be/dQw4w9WgXcQ?t=42",
+        "https://www.youtube.com/shorts/dQw4w9WgXcQ",
+        "https://www.youtube.com/shorts/dQw4w9WgXcQ?feature=share",
+        "https://www.youtube.com/live/dQw4w9WgXcQ?si=abc",
+        "https://www.youtube.com/embed/dQw4w9WgXcQ",
+        "https://m.youtube.com/watch?feature=share&v=dQw4w9WgXcQ",
+        "youtube.com/watch?v=dQw4w9WgXcQ",
+    ])
+    def test_extracts_clean_id(self, url):
+        assert analyzers.extract_video_id(url) == "dQw4w9WgXcQ"
+
+    def test_youtube_url_without_id_returns_input(self):
+        url = "https://www.youtube.com/feed/subscriptions"
+        assert analyzers.extract_video_id(url) == url
+
+
+class TestExampleGeneratorCodeFence:
+    @patch('helper_functions.analyzers.ask_fromfullcontext')
+    def test_python_fenced_list_parses_intact(self, mock_ask):
+        mock_ask.return_value = '```python\n[["python tips?"], ["how?"]]\n```'
+        assert analyzers.example_generator() == [["python tips?"], ["how?"]]
+
+    @patch('helper_functions.analyzers.ask_fromfullcontext')
+    def test_plain_fence_is_stripped(self, mock_ask):
+        """Plain ``` fences used to skip stripping and fall back to the default questions"""
+        mock_ask.return_value = '```\n[["What changed?"]]\n```'
+        assert analyzers.example_generator() == [["What changed?"]]
+
+    def test_strip_code_fence_helper(self):
+        assert analyzers._strip_code_fence('```\n["a"]\n```') == '["a"]'
+        assert analyzers._strip_code_fence('["a"]') == '["a"]'
+
+
+class TestAskFromFullContextBudget:
+    def test_context_truncated_by_tokens_not_max_input_size(self, temp_summary_folder, monkeypatch):
+        """Long documents keep far more than the old 4096-char cut, but stay within budget"""
+        monkeypatch.setattr(analyzers, 'SUMMARY_FOLDER', temp_summary_folder)
+        monkeypatch.setattr(analyzers, '_context_token_budget', lambda: 2000)
+        long_text = "word " * 10000
+        with open(os.path.join(temp_summary_folder, "full_text.txt"), "w") as f:
+            f.write(long_text)
+        mock_client = Mock()
+        mock_client.chat_completion.return_value = "ok"
+        monkeypatch.setattr(analyzers, '_get_default_client', lambda: mock_client)
+
+        analyzers.ask_fromfullcontext("Q", "{context_str}|{query_str}")
+
+        prompt = mock_client.chat_completion.call_args.kwargs["messages"][0]["content"]
+        context = prompt.split("|")[0]
+        assert len(context) > 4096
+        encoder = analyzers._get_token_encoder()
+        if encoder is not None:
+            assert len(encoder.encode(context)) <= 2000
+        else:
+            assert len(context) <= 2000 * 4
+
+    def test_budget_uses_llm_context_window(self, monkeypatch):
+        monkeypatch.setattr(analyzers.config, "llm_context_window", 50000, raising=False)
+        monkeypatch.setattr(analyzers, "max_tokens", 4000)
+        assert analyzers._context_token_budget() == 50000 - 4000 - analyzers._PROMPT_OVERHEAD_TOKENS
+
+    def test_truncate_without_tiktoken_falls_back_to_chars(self, monkeypatch):
+        monkeypatch.setattr(analyzers, "_get_token_encoder", lambda: None)
+        assert analyzers.truncate_to_token_budget("x" * 100, 10) == "x" * 40
+
+    def test_selected_model_is_used_for_chat(self, temp_summary_folder, monkeypatch):
+        monkeypatch.setattr(analyzers, 'SUMMARY_FOLDER', temp_summary_folder)
+        with open(os.path.join(temp_summary_folder, "full_text.txt"), "w") as f:
+            f.write("doc")
+        default_client = Mock()
+        monkeypatch.setattr(analyzers, '_get_default_client', lambda: default_client)
+        selected_client = Mock()
+        selected_client.chat_completion.return_value = "from selected"
+
+        with patch('helper_functions.analyzers.get_client', return_value=selected_client) as mock_get_client:
+            result = analyzers.ask_fromfullcontext("Q", "{context_str}{query_str}", model_name="OLLAMA:test-model")
+
+        assert result == "from selected"
+        mock_get_client.assert_called_once_with(provider="ollama", model_tier="smart", model_name="test-model")
+        default_client.chat_completion.assert_not_called()
+
+
+class TestBinaryUploadsNeverIndexed:
+    @patch('helper_functions.analyzers.SimpleVectorStore')
+    def test_build_index_skips_media_and_images(self, mock_store, temp_upload_folder,
+                                                temp_vector_folder, temp_summary_folder, monkeypatch):
+        monkeypatch.setattr(analyzers, 'UPLOAD_FOLDER', temp_upload_folder)
+        monkeypatch.setattr(analyzers, 'VECTOR_FOLDER', temp_vector_folder)
+        monkeypatch.setattr(analyzers, 'SUMMARY_FOLDER', temp_summary_folder)
+        monkeypatch.setattr(analyzers, '_get_default_client', lambda: Mock())
+        with open(os.path.join(temp_upload_folder, "notes.txt"), "w") as f:
+            f.write("Readable notes.")
+        for name in ("video.mp4", "audio.mp3", "photo.png"):
+            with open(os.path.join(temp_upload_folder, name), "wb") as f:
+                f.write(b"\x00\x01binary-noise\xff")
+
+        analyzers.build_index()
+
+        docs = mock_store.from_documents.call_args.args[0]
+        assert {d.metadata["filename"] for d in docs} == {"notes.txt"}
+        with open(os.path.join(temp_summary_folder, "full_text.txt")) as f:
+            assert "binary-noise" not in f.read()
+
+    @patch('helper_functions.analyzers.example_generator', return_value=[])
+    @patch('helper_functions.analyzers.summary_generator', return_value="Summary")
+    @patch('helper_functions.analyzers.build_index')
+    @patch('helper_functions.analyzers.transcribe_media_file')
+    def test_audio_upload_is_transcribed_before_indexing(self, mock_transcribe, mock_build,
+                                                          mock_summary, mock_example,
+                                                          temp_upload_folder, tmp_path, monkeypatch):
+        monkeypatch.setattr(analyzers, 'UPLOAD_FOLDER', temp_upload_folder)
+        source = tmp_path / "talk.mp3"
+        source.write_bytes(b"ID3fake")
+        upload = Mock()
+        upload.name = str(source)
+
+        result = analyzers.process_files([upload], False, "LITELLM:test-model")
+
+        mock_transcribe.assert_called_once_with("talk.mp3", "talk_transcript.txt")
+        mock_build.assert_called_once()
+        mock_summary.assert_called_once_with("LITELLM:test-model")
+        assert result[0] == "Files uploaded and Index built successfully!"
+
+
+class TestWhisperModelConfig:
+    @patch('helper_functions.analyzers.whisper.load_model')
+    def test_whisper_model_name_comes_from_config(self, mock_load_model, temp_upload_folder, monkeypatch):
+        monkeypatch.setattr(analyzers, 'UPLOAD_FOLDER', temp_upload_folder)
+        monkeypatch.setattr(analyzers.config, "whisper_model_name", "test-whisper-model", raising=False)
+        mock_load_model.return_value = Mock(transcribe=Mock(return_value={"text": "t"}))
+
+        analyzers.transcribe_audio_with_whisper()
+
+        mock_load_model.assert_called_once_with("test-whisper-model")
+
+    @patch('helper_functions.analyzers.whisper.load_model')
+    def test_whisper_defaults_to_base(self, mock_load_model, temp_upload_folder, monkeypatch):
+        monkeypatch.setattr(analyzers, 'UPLOAD_FOLDER', temp_upload_folder)
+        monkeypatch.setattr(analyzers.config, "whisper_model_name", None, raising=False)
+        mock_load_model.return_value = Mock(transcribe=Mock(return_value={"text": "t"}))
+
+        analyzers.transcribe_audio_with_whisper()
+
+        mock_load_model.assert_called_once_with("base")
+
+
+class TestMemoryModelThreading:
+    @patch('helper_functions.analyzers.save_memory', return_value="Saved")
+    @patch('helper_functions.analyzers.process_video', return_value=("ok", "Summary", [], "Title"))
+    @patch('helper_functions.analyzers.clearallfiles')
+    def test_selected_model_is_used_for_memory_save(self, mock_clear, mock_process, mock_save):
+        analyzers.analyze_ytvideo("https://youtu.be/abc", True, model_name="OLLAMA:test-model")
+
+        mock_process.assert_called_once_with("https://youtu.be/abc", True, "OLLAMA:test-model")
+        assert mock_save.call_args.kwargs["model_name"] == "OLLAMA:test-model"
+
+    @patch('helper_functions.analyzers.save_memory', return_value="Saved")
+    @patch('helper_functions.analyzers.process_media', return_value=("ok", "Summary", [], "Title"))
+    @patch('helper_functions.analyzers.clearallfiles')
+    def test_memory_save_without_model_uses_config_default(self, mock_clear, mock_process, mock_save, monkeypatch):
+        monkeypatch.setattr(analyzers.config, "default_memory_model_name", "test-memory-model", raising=False)
+
+        analyzers.analyze_media("https://example.com/a.mp3", True)
+
+        assert mock_save.call_args.kwargs["model_name"] == "test-memory-model"

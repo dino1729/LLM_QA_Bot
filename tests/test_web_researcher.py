@@ -76,6 +76,35 @@ class TestConductWebResearch:
         assert "https://example.com/ai" in result
         mock_search.assert_called_once()
 
+    @patch("helper_functions.web_researcher.get_client")
+    @patch("helper_functions.web_researcher.extract_page_content")
+    @patch("helper_functions.web_researcher.search_with_perplexity")
+    def test_conduct_web_research_model_name_routes_through_get_client(
+        self,
+        mock_search,
+        mock_extract,
+        mock_get_client,
+    ):
+        """An explicit model_name must still go through get_client, not a raw OpenAI SDK."""
+        mock_search.return_value = [
+            {"title": "AI News", "url": "https://example.com/ai", "snippet": ""}
+        ]
+        mock_extract.return_value = "x" * 200
+        mock_client = Mock()
+        mock_client.chat_completion.return_value = "Report body"
+        mock_get_client.return_value = mock_client
+
+        with patch("openai.OpenAI") as mock_openai:
+            result = web_researcher.conduct_web_research(
+                "query", provider="litellm", model_name="some-model"
+            )
+
+        mock_openai.assert_not_called()
+        mock_get_client.assert_called_once_with(
+            provider="litellm", model_tier="smart", model_name="some-model"
+        )
+        assert "Report body" in result
+
     @patch("helper_functions.web_researcher.search_with_perplexity")
     @patch("helper_functions.web_researcher.extract_page_content")
     def test_conduct_web_research_handles_empty_content(self, mock_extract, mock_search):

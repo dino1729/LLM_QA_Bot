@@ -3,7 +3,6 @@ Test script for Audio Processors (TTS)
 Tests the NVIDIA Riva integration
 """
 import os
-import sys
 import time
 from helper_functions.audio_processors import text_to_speech_nospeak
 

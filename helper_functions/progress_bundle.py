@@ -4,8 +4,6 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List
 
-from helper_functions.weather_utils import get_weather
-
 logger = logging.getLogger(__name__)
 
 BUNDLE_SCHEMA_VERSION = "1.0.0"
@@ -44,7 +42,8 @@ def compute_quarter_progress() -> Dict[str, Any]:
         start_of_quarter = earnings_dates[3]
         end_of_quarter = earnings_dates[4]
         if now < earnings_dates[0]:
-            current_quarter = 1
+            # Jan 1 to Jan 23 is still the quarter that began last Oct 24.
+            current_quarter = 4
             start_of_quarter = datetime(current_year - 1, 10, 24)
             end_of_quarter = earnings_dates[0]
 
@@ -197,86 +196,3 @@ def save_to_output_dir(
 
     logger.info("Saved to %s", filepath)
     return filepath
-
-
-def generate_progress_message(
-    days_completed, weeks_completed, days_left, weeks_left, percent_days_left
-):
-    """Return plain-text progress summary including weather details."""
-    temp, status = get_weather()
-    now = datetime.now()
-    date_time = now.strftime("%B %d, %Y %H:%M:%S")
-    current_year = now.year
-
-    earnings_dates = [
-        datetime(current_year, 1, 23),
-        datetime(current_year, 4, 25),
-        datetime(current_year, 7, 29),
-        datetime(current_year, 10, 24),
-        datetime(current_year + 1, 1, 23),
-    ]
-
-    current_quarter = None
-    for i in range(len(earnings_dates) - 1):
-        if earnings_dates[i] <= now < earnings_dates[i + 1]:
-            current_quarter = i + 1
-            start_of_quarter = earnings_dates[i]
-            end_of_quarter = earnings_dates[i + 1]
-            break
-
-    if current_quarter is None:
-        current_quarter = 4
-        start_of_quarter = earnings_dates[3]
-        end_of_quarter = earnings_dates[4]
-        if now < earnings_dates[0]:
-            current_quarter = 1
-            start_of_quarter = datetime(current_year - 1, 10, 24)
-            end_of_quarter = earnings_dates[0]
-
-    days_in_quarter = (end_of_quarter - start_of_quarter).days
-    days_completed_in_quarter = (now - start_of_quarter).days
-    if days_in_quarter == 0:
-        days_in_quarter = 1
-    percent_days_left_in_quarter = (
-        (days_in_quarter - days_completed_in_quarter) / days_in_quarter
-    ) * 100
-
-    progress_bar_full = "█"
-    progress_bar_empty = "░"
-    progress_bar_length = 20
-    quarter_progress_filled_length = int(
-        progress_bar_length * (100 - percent_days_left_in_quarter) / 100
-    )
-    quarter_progress_bar = (
-        progress_bar_full * quarter_progress_filled_length
-        + progress_bar_empty * (progress_bar_length - quarter_progress_filled_length)
-    )
-
-    progress_filled_length = int(progress_bar_length * (100 - percent_days_left) / 100)
-    progress_bar = (
-        progress_bar_full * progress_filled_length
-        + progress_bar_empty * (progress_bar_length - progress_filled_length)
-    )
-
-    return f"""
-
-    Year Progress Report
-
-    Today's Date and Time: {date_time}
-    Weather in North Plains, OR: {temp}°C, {status}
-
-    Current Quarter: Q{current_quarter}
-
-    Q{current_quarter} Progress: [{quarter_progress_bar}] {100 - percent_days_left_in_quarter:.2f}% completed
-    Days left in Q{current_quarter}: {days_in_quarter - days_completed_in_quarter}
-
-    Days completed in the year: {days_completed}
-    Weeks completed in the year: {weeks_completed:.2f}
-
-    Days left in the year: {days_left}
-    Weeks left in the year: {weeks_left:.2f}
-    Percentage of the year left: {percent_days_left:.2f}%
-
-    Year Progress: [{progress_bar}] {100 - percent_days_left:.2f}% completed
-
-    """

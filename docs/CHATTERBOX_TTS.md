@@ -85,13 +85,6 @@ audio_data = tts.synthesize(
 
 # Save to file
 tts.save_audio(audio_data, "output.wav")
-
-# Or synthesize directly to file
-tts.synthesize_to_file(
-    text,
-    "output.wav",
-    audio_prompt_path="/path/to/reference_audio.wav"
-)
 ```
 
 ### Multilingual Usage
@@ -108,11 +101,9 @@ tts.save_audio(audio_fr, "output_french.wav")
 # Chinese
 audio_zh = tts.synthesize("你好，今天天气真不错。", language_id="zh")
 tts.save_audio(audio_zh, "output_chinese.wav")
-
-# Supported languages
-languages = tts.get_supported_languages()
-print(languages)  # ['ar', 'da', 'de', 'el', 'en', 'es', 'fi', 'fr', ...]
 ```
+
+Supported language codes: ar, da, de, el, en, es, fi, fr, he, hi, it, ja, ko, ms, nl, no, pl, pt, ru, sv, sw, tr, zh.
 
 ### Advanced Parameters
 
@@ -195,20 +186,16 @@ Example output:
 
 ### Newsletter Generation
 
-Modify `year_progress_and_news_reporter_litellm.py` to use Chatterbox:
+Chatterbox is the default TTS for `year_progress_and_news_reporter_litellm.py`.
+The reporter and the podcast orchestrator share one cached model instance via
+`get_chatterbox_tts()`, so only one copy is loaded on the GPU:
 
 ```python
 from helper_functions.tts_chatterbox import get_chatterbox_tts
 
-# Initialize TTS
 tts = get_chatterbox_tts(model_type="turbo")
-
-# Generate newsletter audio
-tts.synthesize_to_file(
-    newsletter_text,
-    "newsletter_audio.wav",
-    audio_prompt_path=config.chatterbox_tts_audio_prompt_path
-)
+audio = tts.synthesize(newsletter_text, audio_prompt_path="voices/c3po.wav")
+tts.save_audio(audio, "newsletter_audio.wav")
 ```
 
 ### Voice Bot Applications
@@ -221,7 +208,7 @@ tts = get_chatterbox_tts()
 # Generate response with emotion
 response = "I understand your concern [pause]. Let me help you with that."
 audio = tts.synthesize(response, audio_prompt_path="voice_reference.wav")
-tts.play_audio_with_amplitude(audio)  # Play with amplitude visualization
+tts.save_audio(audio, "response.wav")
 ```
 
 ## Troubleshooting
@@ -313,12 +300,6 @@ class ChatterboxTTS:
     ) -> np.ndarray
 
     def save_audio(audio_data: np.ndarray, output_path: str) -> bool
-
-    def synthesize_to_file(...) -> bool
-
-    def get_supported_languages() -> List[str]
-
-    def get_gpu_memory_info() -> dict
 ```
 
 ### Helper Function

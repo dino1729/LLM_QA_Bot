@@ -45,6 +45,7 @@ LLM_QA_Bot centralizes knowledge ingestion and retrieval. Upload a document, pas
 ### Memory Palace
 - Use the Memorize checkbox to push curated content into a Supabase-backed Memory Palace for long-term recall.
 - Search the Memory Palace via semantic similarity (with Azure/OpenAI embeddings) and stream the response back into the UI.
+- Paste a public article, captioned YouTube URL, or direct PDF into EDITH on Telegram to process the complete source, preview 5-15 deduplicated lessons, and save them with provenance.
 - Companion Memory Palace app: https://github.com/dino1729/mymemorypalace
 
 ### Multi-provider Chat and Live Search
@@ -70,17 +71,16 @@ LLM_QA_Bot centralizes knowledge ingestion and retrieval. Upload a document, pas
 ![LLM Trip Planner](./screenshots/cityplanner.png)
 
 ## Architecture
-- **Interface**: Gradio apps in `misc_scripts/azure_gradioui.py` (Azure-focused) and `gradio_ui_full.py` (full provider switchboard).
-- **Content processing**: `helper_functions/analyzers.py` orchestrates Whisper, yt-dlp, LlamaIndex, and the unified LLM client.
+- **Interface**: `gradio_ui_full.py` serves the Gradio UI and the `/api/*` routes the React frontend uses.
+- **Content processing**: `helper_functions/analyzers.py` orchestrates Whisper, yt-dlp, the JSON vector store, and the unified LLM client.
 - **Vector storage**: Local folders (`UPLOAD_FOLDER`, `SUMMARY_FOLDER`, `VECTOR_FOLDER`) hold raw uploads and persisted indexes.
-- **Memory Palace**: `helper_functions/query_supabasememory.py` streams Supabase RPC results via Azure embeddings.
+- **Memory Palace**: `helper_functions/query_supabasememory.py` streams Supabase RPC results; query embeddings use Azure (matching the stored vectors) and the answer LLM goes through `get_client()`.
 - **LLM routing**: `helper_functions/llm_client.py` selects LiteLLM, Ollama, Gemini, Cohere, Groq, or native OpenAI clients.
 - **Aux tools**: Trip planner, food planner, query agents, and image utilities live under `helper_functions/`.
 - **Testing**: Over 150 pytest cases (see `tests/`) cover analyzers, chat generation, Perplexity, planners, and Supabase flows.
 
 ## Project Layout
 - `gradio_ui_full.py`: Main multi-provider Gradio UI entry point.
-- `misc_scripts/azure_gradioui.py`: Azure-first Gradio variant with the same toolbelt.
 - `helper_functions/`: Core analyzers, chat generators, planners, image helpers, and Memory Palace connectors.
 - `config/`: Runtime settings (`config.yml`), prompt templates, and optional `.env` secrets.
 - `frontend/`: Vite/React UI scaffold (run `npm install` then `npm run dev` for experiments).
@@ -88,7 +88,7 @@ LLM_QA_Bot centralizes knowledge ingestion and retrieval. Upload a document, pas
 - `screenshots/`: Screenshots and demo images showcasing the UI features.
 
 ## Prerequisites
-- Python 3.10+ (virtual environments recommended).
+- Python 3.11+ (virtual environments recommended).
 - `ffmpeg` installed and on your PATH (required for moviepy/Whisper).
 - Access tokens for the providers you plan to enable (OpenAI/Azure, Gemini, Cohere, Groq, LiteLLM proxy, Ollama, Tavily, Perplexity, Supabase, OpenWeather, etc.).
 - Optional: NVIDIA NIM credentials for the image studio tab, and a running Supabase project with the `mp_search` RPC if you intend to use the Memory Palace sync.
@@ -129,6 +129,7 @@ All runtime settings live in `config/config.yml`. The most important sections ar
 | Image generation | `nvidia_*`, `openai_image_model`, `openai_image_enhancement_model` | Configure the Image Studio tab. |
 | Weather / Email | `openweather_api_key`, `pyowm_api_key`, `yahoo_id`, `yahoo_app_password` | Used by the planner and notification helpers. |
 | Memory Palace | `supabase_service_role_key`, `public_supabase_url`, or `supabase_url`/`supabase_key` via `.env` | Required to push or query saved memories. |
+| Link ingestion | `link_ingestion.max_words`, `chunk_tokens`, `map_tier`, `reduce_tier`, timeout/download limits | Controls complete-source Telegram and CLI ingestion. |
 | Paths | `UPLOAD_FOLDER`, `WEB_SEARCH_FOLDER`, `SUMMARY_FOLDER`, `VECTOR_FOLDER` | File system locations for temporary assets and indexes. |
 | Settings | `temperature`, `max_tokens`, `model_name`, `context_window`, `default_chatbot_model`, etc. | LlamaIndex prompt/helper defaults. |
 
@@ -141,11 +142,6 @@ All runtime settings live in `config/config.yml`. The most important sections ar
 - Secrets storage: use `config/.env` or a local `.env` file and keep keys out of Git. Environment variables override `config.yml` where applicable.
 
 ## Running the App
-### Local Gradio UI (Azure-focused layout)
-```bash
-python misc_scripts/azure_gradioui.py
-```
-
 ### Local Gradio UI (Full provider switchboard)
 ```bash
 python gradio_ui_full.py
@@ -174,14 +170,13 @@ Mount a volume for the `paths` directories if you want to persist indexes or upl
 - **One-shot full stack**: from repo root run `./start_fullstack.sh`. It creates/uses `.venv`, installs Python deps, builds the frontend, and launches `gradio_ui_full.py`.
 - **Backend only (dev)**: `source .venv/bin/activate && python gradio_ui_full.py`. This starts FastAPI/Gradio on http://0.0.0.0:7860 with `/api/*` routes and serves a built `frontend/dist` if present.
 - **Frontend dev server**: in another terminal `cd frontend && npm install && npm run dev`. Vite serves the UI on its own port; ensure the backend is running so API calls to `/api` succeed. Use a proxy if the backend lives on a different host/port.
-- **Azure-focused UI**: `python misc_scripts/azure_gradioui.py` for the simplified Azure layout and endpoints.
 - **Headless Docker**: `docker run --restart always -p 7860:7860 -v $(pwd)/data:/app/data llmqabot`. Add `--gpus all` if you plan to run Whisper locally.
 - **Config check**: after editing `config/config.yml` or `.env`, restart the server so new keys are picked up. Keep secrets in `.env` (git-ignored) and refer to them from `config/config.yml` using environment variable expansion if needed.
 
 ## Typical Workflows
 ### Analyze a document, article, or video
 1. Open the "Content Analysis" tab and upload files or paste a URL/YouTube link.
-2. Choose whether to run in lite mode (transcript only) or allow full downloads.
+2. Videos without captions are downloaded and transcribed with Whisper before indexing.
 3. Review the generated summary and suggested follow-up questions.
 4. Ask additional questions against the freshly-built vector store without reprocessing the source.
 
@@ -189,6 +184,15 @@ Mount a volume for the `paths` directories if you want to persist indexes or upl
 1. Check the "Memorize" box before or after analysis to store the document in Supabase.
 2. Use the Memory Palace tab to run semantic searches across everything you have saved.
 3. Streamed responses show which memories were retrieved so you can cite or revisit them later.
+
+For the local EDITH lesson store, paste a standalone public article, captioned YouTube, or direct PDF URL into the Telegram bot. EDITH processes the complete source (up to 50,000 words), shows the exact deduplicated lessons it proposes, and writes only after you tap **Save to Memory Palace** or **Save + Archive**.
+
+Local files use the same preview-before-save pipeline from the CLI, including
+Markdown files:
+
+```bash
+python scripts/ingest_to_memory.py /absolute/path/to/transcript.md
+```
 
 ### Chat, research, and plan
 1. Switch to the Chat tab to pick Azure, Gemini, Cohere, Groq, LiteLLM, or Ollama models.
