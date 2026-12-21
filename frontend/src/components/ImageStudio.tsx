@@ -48,17 +48,17 @@ export function ImageStudio() {
   const [editFileUrl, setEditFileUrl] = useState('');
 
   const presetPrompts = [
-    { emoji: '🌆', label: 'Cityscape', text: 'A futuristic cityscape at sunset, synthwave style' },
-    { emoji: '🐶', label: 'Space dog', text: 'A golden retriever wearing a space helmet, digital art' },
-    { emoji: '🍔', label: 'Giant burger', text: 'A giant cheeseburger resting on a mountaintop' },
-    { emoji: '🎨', label: 'Watercolor', text: 'A dense forest painted in watercolor style' }
+    { label: 'Cityscape', text: 'A futuristic cityscape at sunset, synthwave style' },
+    { label: 'Space dog', text: 'A golden retriever wearing a space helmet, digital art' },
+    { label: 'Giant burger', text: 'A giant cheeseburger resting on a mountaintop' },
+    { label: 'Watercolor', text: 'A dense forest painted in watercolor style' }
   ];
 
   const editPresets = [
-    { emoji: '🎨', label: 'Studio Ghibli', text: 'Convert to Studio Ghibli animation style' },
-    { emoji: '📺', label: 'The Simpsons', text: 'Turn the subjects into Simpsons characters' },
-    { emoji: '☃️', label: 'South Park', text: 'Turn the subjects into South Park characters' },
-    { emoji: '💥', label: 'Comic book', text: 'Convert to comic book style with dramatic effects' }
+    { label: 'Studio Ghibli', text: 'Convert to Studio Ghibli animation style' },
+    { label: 'The Simpsons', text: 'Turn the subjects into Simpsons characters' },
+    { label: 'South Park', text: 'Turn the subjects into South Park characters' },
+    { label: 'Comic book', text: 'Convert to comic book style with dramatic effects' }
   ];
 
   const handleGenerate = async () => {
@@ -181,267 +181,126 @@ export function ImageStudio() {
 
   return (
     <div className="image-studio">
-        <div style={{ marginBottom: '32px', textAlign: 'center' }}>
-          <div className="pill-tabs">
-            <button className={`pill-btn ${mode === 'generate' ? 'active' : ''}`} aria-pressed={mode === 'generate'} onClick={() => setMode('generate')}>
-              ✨ Generate
-            </button>
-            <button className={`pill-btn ${mode === 'edit' ? 'active' : ''}`} aria-pressed={mode === 'edit'} onClick={() => setMode('edit')}>
-              🎨 Edit
-            </button>
+      <div className="section-tabs">
+        <div className="pill-tabs">
+          <button className={`pill-btn ${mode === 'generate' ? 'active' : ''}`} aria-pressed={mode === 'generate'} onClick={() => setMode('generate')}>
+            Generate
+          </button>
+          <button className={`pill-btn ${mode === 'edit' ? 'active' : ''}`} aria-pressed={mode === 'edit'} onClick={() => setMode('edit')}>
+            Edit
+          </button>
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="card-header">
+          <h2 className="card-title">{mode === 'generate' ? 'Generate an image' : 'Edit an image'}</h2>
+          <select className="image-provider" aria-label="Image provider" value={provider} onChange={e => setProvider(e.target.value)}>
+            <option value="nvidia">NVIDIA (Stable Diffusion 3)</option>
+          </select>
+        </div>
+
+        {mode === 'edit' && (
+          <div className="field">
+            <span className="field-label">Image to edit</span>
+            <label className={`upload-control dropzone${editFile ? ' is-filled' : ''}${uploading ? ' is-busy' : ''}`}>
+              {uploading ? (
+                <>
+                  <p className="dropzone-title">Uploading…</p>
+                  <p className="dropzone-hint">Please wait</p>
+                </>
+              ) : editFile ? (
+                <>
+                  <p className="dropzone-title">{editFile.name}</p>
+                  <p className="dropzone-hint">Choose a different image</p>
+                </>
+              ) : (
+                <>
+                  <p className="dropzone-title">Choose an image</p>
+                  <p className="dropzone-hint">PNG, JPG, or WEBP up to 10MB</p>
+                </>
+              )}
+              <input
+                className="visually-hidden"
+                type="file"
+                aria-label="Upload image to edit"
+                onChange={e => e.target.files && handleUpload(e.target.files[0])}
+                accept="image/*"
+                disabled={uploading}
+              />
+            </label>
           </div>
+        )}
+
+        <div className="field">
+          <label className="field-label" htmlFor="image-prompt">Prompt</label>
+          <textarea
+            id="image-prompt"
+            value={prompt}
+            onChange={e => setPrompt(e.target.value)}
+            rows={3}
+            placeholder="Describe the image you want to create…"
+          />
         </div>
-        
-        <div className="card">
-            <div className="card-header">
-                <h2 className="card-title">{mode === 'generate' ? '✨ Generate Image' : '🎨 Edit Image'}</h2>
-                <select className="image-provider" aria-label="Image provider" value={provider} onChange={e => setProvider(e.target.value)}>
-                    <option value="nvidia">NVIDIA (Stable Diffusion 3)</option>
-                </select>
-            </div>
-            
-            {mode === 'edit' && (
-                <div style={{ 
-                  marginBottom: '24px'
-                }}>
-                    <label style={{ 
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '8px',
-                      fontSize: '12px', 
-                      fontWeight: 600,
-                      marginBottom: '12px',
-                      color: 'var(--text-primary)',
-                      textTransform: 'uppercase',
-                      letterSpacing: '0.5px'
-                    }}>
-                      <span style={{ fontSize: '16px' }}>🖼️</span>
-                      <span>Upload Image to Edit</span>
-                    </label>
-                    
-                    <label className="upload-control" style={{
-                      display: 'flex',
-                      flexDirection: 'column',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      gap: '16px',
-                      padding: '40px 24px',
-                      background: editFile 
-                        ? 'linear-gradient(135deg, rgba(212, 175, 55, 0.08) 0%, rgba(22, 25, 32, 0.6) 100%)'
-                        : 'rgba(0, 0, 0, 0.2)',
-                      border: editFile 
-                        ? '2px solid rgba(212, 175, 55, 0.3)'
-                        : '2px dashed var(--border-medium)',
-                      borderRadius: 'var(--border-radius-md)',
-                      cursor: uploading ? 'wait' : 'pointer',
-                      transition: 'all var(--transition-base)',
-                      opacity: uploading ? 0.6 : 1,
-                    }}
-                    onMouseOver={e => {
-                      if (!editFile) {
-                        e.currentTarget.style.borderColor = 'var(--accent-gold)';
-                        e.currentTarget.style.background = 'rgba(0, 0, 0, 0.3)';
-                      }
-                    }}
-                    onMouseOut={e => {
-                      if (!editFile) {
-                        e.currentTarget.style.borderColor = 'var(--border-medium)';
-                        e.currentTarget.style.background = 'rgba(0, 0, 0, 0.2)';
-                      }
-                    }}
-                    >
-                      <div style={{ fontSize: '48px', opacity: uploading ? 0.6 : (editFile ? 1 : 0.4) }}>
-                        {uploading ? '⏳' : (editFile ? '✓' : '📤')}
-                      </div>
-                      <div style={{ textAlign: 'center' }}>
-                        {uploading ? (
-                          <>
-                            <p style={{ 
-                              fontSize: '15px', 
-                              color: 'var(--accent-gold)', 
-                              margin: 0,
-                              fontWeight: 600
-                            }}>
-                              Uploading...
-                            </p>
-                            <p style={{
-                              fontSize: '13px',
-                              color: 'var(--text-muted)',
-                              marginTop: '8px',
-                              fontStyle: 'italic'
-                            }}>
-                              Please wait
-                            </p>
-                          </>
-                        ) : editFile ? (
-                          <>
-                            <p style={{ 
-                              fontSize: '15px', 
-                              color: 'var(--accent-gold)', 
-                              margin: 0,
-                              fontWeight: 600
-                            }}>
-                              {editFile.name}
-                            </p>
-                            <p style={{
-                              fontSize: '13px',
-                              color: 'var(--text-muted)',
-                              marginTop: '8px',
-                              fontStyle: 'italic'
-                            }}>
-                              Change image
-                            </p>
-                          </>
-                        ) : (
-                          <>
-                            <p style={{ 
-                              fontSize: '15px', 
-                              color: 'var(--text-primary)', 
-                              margin: 0,
-                              fontWeight: 500
-                            }}>
-                              Choose an image
-                            </p>
-                            <p style={{
-                              fontSize: '13px',
-                              color: 'var(--text-muted)',
-                              marginTop: '8px'
-                            }}>
-                              PNG, JPG, WEBP up to 10MB
-                            </p>
-                          </>
-                        )}
-                      </div>
-                      <input
-                        className="visually-hidden"
-                        type="file"
-                        aria-label="Upload image to edit"
-                        onChange={e => e.target.files && handleUpload(e.target.files[0])}
-                        accept="image/*"
-                        disabled={uploading}
-                      />
-                    </label>
-                </div>
-            )}
-            
-            <div style={{ marginBottom: '20px' }}>
-                <label htmlFor="image-prompt" style={{
-                  display: 'block', 
-                  fontSize: '14px', 
-                  fontWeight: 500,
-                  marginBottom: '10px',
-                  color: 'var(--text-secondary)'
-                }}>
-                  Prompt
-                </label>
-                <textarea
-                    id="image-prompt"
-                    value={prompt} 
-                    onChange={e => setPrompt(e.target.value)} 
-                    rows={3} 
-                    placeholder="Describe the image you want to create..."
-                />
-            </div>
-            
-            <div className="image-actions">
-                <select aria-label="Image size" value={size} onChange={e => setSize(e.target.value)}>
-                    <option value="1024x1024">1024×1024 (Square)</option>
-                    <option value="1024x1536">1024×1536 (Portrait)</option>
-                    <option value="1536x1024">1536×1024 (Landscape)</option>
-                </select>
-                <button className="btn btn-secondary" onClick={handleEnhance} disabled={enhancing}>
-                    {enhancing ? 'Enhancing…' : 'Enhance prompt'}
-                </button>
-                <button className="btn btn-secondary" onClick={handleSurprise} disabled={surprising}>
-                    {surprising ? 'Loading…' : 'Surprise me'}
-                </button>
-            </div>
 
-            <div className="image-presets" role="group" aria-label="Prompt presets">
-                {(mode === 'generate' ? presetPrompts : editPresets).map(preset => (
-                    <button key={preset.label} type="button" className="btn btn-secondary" onClick={() => setPrompt(preset.text)}>
-                        <span aria-hidden="true">{preset.emoji}</span>
-                        {preset.label}
-                    </button>
-                ))}
-            </div>
+        <div className="image-actions">
+          <select aria-label="Image size" value={size} onChange={e => setSize(e.target.value)}>
+            <option value="1024x1024">1024×1024 (Square)</option>
+            <option value="1024x1536">1024×1536 (Portrait)</option>
+            <option value="1536x1024">1536×1024 (Landscape)</option>
+          </select>
+          <button className="btn btn-secondary" onClick={handleEnhance} disabled={enhancing}>
+            {enhancing ? 'Enhancing…' : 'Enhance prompt'}
+          </button>
+          <button className="btn btn-secondary" onClick={handleSurprise} disabled={surprising}>
+            {surprising ? 'Loading…' : 'Surprise me'}
+          </button>
+        </div>
 
-            {enhancedPrompt && (
-                <div style={{ 
-                  marginBottom: '20px',
-                  padding: '16px',
-                  background: 'linear-gradient(135deg, rgba(212, 175, 55, 0.08) 0%, rgba(22, 25, 32, 0.6) 100%)',
-                  borderRadius: 'var(--border-radius-md)',
-                  border: '1px solid rgba(212, 175, 55, 0.2)'
-                }}>
-                    <label style={{ 
-                      display: 'block',
-                      fontSize: '13px',
-                      fontWeight: 600,
-                      marginBottom: '8px',
-                      color: 'var(--accent-gold)',
-                      textTransform: 'uppercase',
-                      letterSpacing: '1px'
-                    }}>
-                      Enhanced Prompt
-                    </label>
-                    <textarea 
-                        value={enhancedPrompt} 
-                        onChange={e => setEnhancedPrompt(e.target.value)} 
-                        rows={3}
-                        style={{ borderColor: 'var(--accent-gold)' }}
-                    />
-                </div>
-            )}
-            
-            <button 
-                className="btn btn-primary" 
-                style={{ width: '100%', fontSize: '16px', padding: '16px' }} 
-                onClick={mode === 'generate' ? handleGenerate : handleEdit}
-                disabled={loading}
-            >
-                {loading ? (
-                  <>
-                    <div className="loader"></div>
-                    <span style={{ marginLeft: '12px' }}>
-                      {mode === 'generate' ? 'Generating...' : 'Editing...'}
-                    </span>
-                  </>
-                ) : (
-                  mode === 'generate' ? '✨ Generate Image' : '🎨 Edit Image'
-                )}
+        <div className="image-presets" role="group" aria-label="Prompt presets">
+          {(mode === 'generate' ? presetPrompts : editPresets).map(preset => (
+            <button key={preset.label} type="button" className="btn btn-secondary" onClick={() => setPrompt(preset.text)}>
+              {preset.label}
             </button>
-            
-            {imgUrl && (
-                <div style={{ 
-                  marginTop: '32px', 
-                  textAlign: 'center',
-                  padding: '24px',
-                  background: 'rgba(255, 255, 255, 0.02)',
-                  borderRadius: 'var(--border-radius-md)',
-                  border: '1px solid var(--border-subtle)'
-                }}>
-                    <img 
-                      src={imgUrl} 
-                      alt="Result" 
-                      style={{ 
-                        maxWidth: '100%', 
-                        borderRadius: 'var(--border-radius-md)', 
-                        boxShadow: '0 8px 32px rgba(0,0,0,0.4), 0 0 0 1px var(--border-subtle)',
-                        marginBottom: '16px'
-                      }} 
-                    />
-                    <a 
-                      href={imgUrl} 
-                      download 
-                      className="btn btn-secondary" 
-                      style={{ minWidth: '160px' }}
-                    >
-                      ⬇️ Download Image
-                    </a>
-                </div>
-            )}
+          ))}
         </div>
+
+        {enhancedPrompt && (
+          <div className="enhanced-prompt">
+            <label className="field-label" htmlFor="enhanced-prompt">Enhanced prompt</label>
+            <textarea
+              id="enhanced-prompt"
+              value={enhancedPrompt}
+              onChange={e => setEnhancedPrompt(e.target.value)}
+              rows={3}
+            />
+          </div>
+        )}
+
+        <button
+          className="btn btn-primary btn-cta"
+          onClick={mode === 'generate' ? handleGenerate : handleEdit}
+          disabled={loading}
+        >
+          {loading ? (
+            <>
+              <div className="loader"></div>
+              <span>{mode === 'generate' ? 'Generating…' : 'Editing…'}</span>
+            </>
+          ) : (
+            mode === 'generate' ? 'Generate' : 'Apply edit'
+          )}
+        </button>
+
+        {imgUrl && (
+          <div className="image-result">
+            <img src={imgUrl} alt="Generated result" />
+            <a href={imgUrl} download className="btn btn-secondary btn-cta">
+              Download
+            </a>
+          </div>
+        )}
+      </div>
     </div>
   );
 }

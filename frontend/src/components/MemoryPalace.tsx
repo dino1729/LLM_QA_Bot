@@ -174,7 +174,7 @@ export function MemoryPalace() {
     <div className="memory-palace">
       <div className="card">
         <div className="card-header">
-          <h2 className="card-title">Memory Palace</h2>
+          <h2 className="card-title">Ask your memories</h2>
           <div className="model-controls">
             <select aria-label="Provider" value={provider} onChange={e => handleProviderChange(e.target.value)}>
               <option value="litellm">LiteLLM</option>
@@ -238,29 +238,24 @@ export function MemoryPalace() {
           </div>
 
           <aside className="memory-context" aria-label="Retrieved context">
-            <h3 style={{ marginTop: 0, fontSize: '16px', color: 'var(--text-secondary)' }}>Retrieved Context</h3>
+            <h3 className="context-title">Retrieved context</h3>
             {retrievedMemories.length === 0 ? (
-              <p style={{ fontSize: '13px', color: 'var(--text-muted)', fontStyle: 'italic' }}>
+              <p className="empty-state">
                 Relevant memories will appear here when you ask a question.
               </p>
             ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+              <div className="context-list">
                 {retrievedMemories.map((mem, i) => (
-                  <div key={i} style={{ 
-                    padding: '12px', 
-                    background: 'rgba(255,255,255,0.03)', 
-                    borderRadius: '8px',
-                    borderLeft: `2px solid var(--accent-gold)`
-                  }}>
-                    <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginBottom: '4px', display: 'flex', justifyContent: 'space-between' }}>
-                      <span>{mem.metadata?.source_type?.toUpperCase()}</span>
-                      <span>Score: {mem.score?.toFixed(2)}</span>
+                  <div key={i} className="context-item">
+                    <div className="context-meta">
+                      <span>{mem.metadata?.source_type}</span>
+                      <span>Score {mem.score?.toFixed(2)}</span>
                     </div>
-                    <div style={{ fontSize: '12px', color: 'var(--text-primary)', maxHeight: '100px', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                    <div className="context-content">
                       {mem.content}
                     </div>
                     {mem.metadata?.source_ref && (
-                      <div style={{ fontSize: '10px', color: 'var(--text-muted)', marginTop: '4px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                      <div className="context-source">
                         Source: {mem.metadata.source_ref}
                       </div>
                     )}

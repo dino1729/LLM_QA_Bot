@@ -205,27 +205,15 @@ export function DocumentQA() {
   };
 
   return (
-    <div className="doc-qa" style={{ position: 'relative' }}>
+    <div className="doc-qa">
       {notification && (
-        <div className="notification" role="status" style={{
-          background: notification.type === 'error' ? 'rgba(220, 38, 38, 0.9)' : 'rgba(16, 185, 129, 0.9)',
-          color: 'white',
-          padding: '12px 24px',
-          borderRadius: '8px',
-          boxShadow: '0 4px 12px rgba(0,0,0,0.3)',
-          zIndex: 1000,
-          animation: 'slideUp 0.3s ease-out',
-          backdropFilter: 'blur(8px)',
-          fontWeight: 500,
-          fontSize: '14px',
-          border: '1px solid rgba(255,255,255,0.1)'
-        }}>
+        <div className={`notification${notification.type === 'error' ? ' is-error' : ''}`} role="status">
           {notification.message}
         </div>
       )}
       <div className="card">
         <div className="card-header">
-          <h2 className="card-title">Analysis Configuration</h2>
+          <h2 className="card-title">Source</h2>
           <div className="model-controls">
             <select aria-label="Provider" value={provider} onChange={e => handleProviderChange(e.target.value)}>
               <option value="litellm">LiteLLM</option>
@@ -250,7 +238,7 @@ export function DocumentQA() {
           </div>
         </div>
         
-        <div style={{ marginBottom: '24px' }}>
+        <div className="field">
           <div className="pill-tabs">
             {['video', 'article', 'file', 'media'].map(t => (
               <button
@@ -268,7 +256,6 @@ export function DocumentQA() {
         <div className="analysis-controls">
           {subTab === 'file' ? (
             <label className="analysis-source upload-control">
-              <span aria-hidden="true">📎</span>
               <span>{file ? file.name : 'Choose file'}</span>
               <input
                 className="visually-hidden"
@@ -289,93 +276,47 @@ export function DocumentQA() {
             />
           )}
           
-          <label style={{ 
-            display: 'flex', 
-            alignItems: 'center', 
-            gap: '8px', 
-            cursor: 'pointer',
-            padding: '0 8px',
-            height: '46px',
-            userSelect: 'none'
-          }}>
-            <input 
-              type="checkbox" 
-              checked={memorize} 
+          <label className="check-control">
+            <input
+              type="checkbox"
+              checked={memorize}
               onChange={e => setMemorize(e.target.checked)}
-              style={{ width: '16px', height: '16px', cursor: 'pointer' }}
             />
-            <span style={{ fontSize: '14px', color: memorize ? 'var(--accent-gold)' : 'var(--text-secondary)' }}>
-              Memorize
-            </span>
+            <span>Memorize</span>
           </label>
 
           <button className="btn btn-primary" onClick={handleProcess} disabled={loading}>
             {loading ? (
               <>
                 <div className="loader"></div>
-                <span style={{ marginLeft: '8px' }}>Processing</span>
+                <span>Processing</span>
               </>
             ) : 'Process'}
           </button>
         </div>
         
         {result && (
-          <div style={{ marginTop: '32px' }}>
-            <div className="card" style={{ 
-              background: 'linear-gradient(135deg, rgba(212, 175, 55, 0.05) 0%, rgba(22, 25, 32, 0.8) 100%)', 
-              borderColor: 'rgba(212, 175, 55, 0.2)' 
-            }}>
-              <h3 style={{ 
-                marginTop: 0, 
-                fontFamily: 'var(--font-display)', 
-                color: 'var(--text-primary)',
-                fontSize: '20px'
-              }}>
-                {result.video_title || result.article_title || result.file_title || result.media_title || 'Analysis Result'}
-              </h3>
-              <p style={{ color: 'var(--accent-gold)', marginBottom: '16px', fontSize: '14px' }}>{result.message}</p>
-              {result.video_memoryupload_status && (
-                <p style={{ color: result.video_memoryupload_status.includes('failed') ? 'red' : 'var(--text-secondary)', marginBottom: '16px', fontSize: '13px' }}>
-                  🧠 {result.video_memoryupload_status}
-                </p>
-              )}
-              {result.article_memoryupload_status && (
-                <p style={{ color: result.article_memoryupload_status.includes('failed') ? 'red' : 'var(--text-secondary)', marginBottom: '16px', fontSize: '13px' }}>
-                  🧠 {result.article_memoryupload_status}
-                </p>
-              )}
-              {result.media_memoryupload_status && (
-                <p style={{ color: result.media_memoryupload_status.includes('failed') ? 'red' : 'var(--text-secondary)', marginBottom: '16px', fontSize: '13px' }}>
-                  🧠 {result.media_memoryupload_status}
-                </p>
-              )}
-              {result.file_memoryupload_status && (
-                <p style={{ color: result.file_memoryupload_status.includes('failed') ? 'red' : 'var(--text-secondary)', marginBottom: '16px', fontSize: '13px' }}>
-                  🧠 {result.file_memoryupload_status}
-                </p>
-              )}
-              <details open>
-                <summary style={{ 
-                  cursor: 'pointer', 
-                  color: 'var(--text-secondary)', 
-                  fontWeight: 600,
-                  fontSize: '15px',
-                  marginBottom: '12px',
-                  userSelect: 'none'
-                }}>
-                  📋 Key Takeaways
-                </summary>
-                <div className="prose" style={{ 
-                  marginTop: '16px', 
-                  paddingLeft: '20px', 
-                  borderLeft: '3px solid var(--accent-gold)',
-                  paddingTop: '4px',
-                  paddingBottom: '4px'
-                }}>
-                  <ReactMarkdown>{result.summary ?? 'No summary available'}</ReactMarkdown>
-                </div>
-              </details>
-            </div>
+          <div className="result-panel">
+            <h3 className="result-title">
+              {result.video_title || result.article_title || result.file_title || result.media_title || 'Analysis Result'}
+            </h3>
+            <p className="result-meta">{result.message}</p>
+            {[
+              result.video_memoryupload_status,
+              result.article_memoryupload_status,
+              result.media_memoryupload_status,
+              result.file_memoryupload_status,
+            ].filter((status): status is string => Boolean(status)).map(status => (
+              <p key={status} className={`result-status${status.includes('failed') ? ' is-failed' : ''}`}>
+                {status}
+              </p>
+            ))}
+            <details open>
+              <summary className="result-summary-toggle">Key takeaways</summary>
+              <div className="prose result-summary">
+                <ReactMarkdown>{result.summary ?? 'No summary available'}</ReactMarkdown>
+              </div>
+            </details>
           </div>
         )}
       </div>
@@ -383,7 +324,7 @@ export function DocumentQA() {
       <div className="card">
         <div className="card-header">
           <h2 className="card-title">Ask Questions</h2>
-          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+          <div className="card-actions">
             <button
               className="btn btn-secondary"
               type="button"
@@ -411,8 +352,8 @@ export function DocumentQA() {
             >
               {resetting ? (
                 <>
-                  <div className="loader" style={{ width: '14px', height: '14px' }}></div>
-                  <span style={{ marginLeft: '6px' }}>Resetting...</span>
+                  <div className="loader loader-sm"></div>
+                  <span>Resetting…</span>
                 </>
               ) : 'Reset DB'}
             </button>
