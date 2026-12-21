@@ -177,7 +177,7 @@ export function AIAssistant() {
     <div className="ai-assistant">
       <div className="card">
         <div className="card-header">
-          <h2 className="card-title">AI Assistant</h2>
+          <h2 className="card-title">Chat</h2>
           <div className="model-controls">
             <select aria-label="Provider" value={provider} onChange={e => handleProviderChange(e.target.value)}>
               <option value="litellm">LiteLLM</option>

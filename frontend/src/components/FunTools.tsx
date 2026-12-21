@@ -150,13 +150,13 @@ export function FunTools() {
 
   return (
     <div className="fun-tools">
-      <div style={{ marginBottom: '32px', textAlign: 'center' }}>
+      <div className="section-tabs">
         <div className="pill-tabs">
           <button className={`pill-btn ${subTab === 'city' ? 'active' : ''}`} aria-pressed={subTab === 'city'} onClick={() => setSubTab('city')}>
-            ✈️ City Planner
+            Trip planner
           </button>
           <button className={`pill-btn ${subTab === 'cravings' ? 'active' : ''}`} aria-pressed={subTab === 'cravings'} onClick={() => setSubTab('cravings')}>
-            🍽️ Cravings
+            Cravings
           </button>
         </div>
       </div>
@@ -164,19 +164,19 @@ export function FunTools() {
       {subTab === 'city' && (
         <div className="card">
           <div className="card-header">
-            <h2 className="card-title" style={{ margin: 0 }}>✈️ Trip Planner</h2>
+            <h2 className="card-title">Trip planner</h2>
             <div className="model-controls">
-              <select 
+              <select
                 aria-label="Provider"
-                value={provider} 
+                value={provider}
                 onChange={e => handleProviderChange(e.target.value)}
               >
                 <option value="litellm">LiteLLM</option>
                 <option value="ollama">Ollama</option>
               </select>
-              <select 
+              <select
                 aria-label="Model"
-                value={model} 
+                value={model}
                 onChange={e => setModel(e.target.value)}
                 disabled={loadingModels || availableModels.length === 0}
               >
@@ -192,97 +192,42 @@ export function FunTools() {
               </select>
             </div>
           </div>
-          
-          <div style={{ 
-            marginBottom: '24px',
-            padding: '20px',
-            background: 'rgba(255, 255, 255, 0.02)',
-            borderRadius: 'var(--border-radius-md)',
-            border: '1px solid var(--border-subtle)'
-          }}>
-            <p style={{ 
-              color: 'var(--text-secondary)', 
-              fontSize: '14px', 
-              margin: 0,
-              lineHeight: 1.6
-            }}>
-              🌍 Get a personalized day-by-day itinerary with attractions, food recommendations, and weather forecasts for your destination.
-            </p>
-          </div>
 
-          <div style={{ 
-            display: 'grid', 
-            gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 12.5rem), 1fr))',
-            gap: '16px', 
-            marginBottom: '20px' 
-          }}>
+          <p className="tool-lede">
+            A day-by-day itinerary with attractions, food, and the weather forecast for your destination.
+          </p>
+
+          <div className="field-grid">
             <div>
-              <label style={{ 
-                display: 'flex',
-                alignItems: 'center',
-                gap: '8px',
-                fontSize: '12px', 
-                fontWeight: 600,
-                marginBottom: '10px',
-                color: 'var(--text-primary)',
-                textTransform: 'uppercase',
-                letterSpacing: '0.5px'
-              }}>
-                <span style={{ fontSize: '16px' }}>📍</span>
-                <span>City Name</span>
-              </label>
-              <input 
-                type="text" 
-                value={city} 
+              <label className="field-label" htmlFor="trip-city">City</label>
+              <input
+                id="trip-city"
+                type="text"
+                value={city}
                 onChange={e => {
                   setCity(e.target.value);
                   setCityError(null); // Clear error when input changes
-                }} 
-                placeholder="e.g., Tokyo, Paris, New York..."
-                style={{
-                  fontSize: '16px',
-                  fontWeight: 500
                 }}
+                placeholder="Tokyo, Paris, New York…"
               />
             </div>
             <div>
-              <label style={{ 
-                display: 'flex',
-                alignItems: 'center',
-                gap: '8px',
-                fontSize: '12px', 
-                fontWeight: 600,
-                marginBottom: '10px',
-                color: 'var(--text-primary)',
-                textTransform: 'uppercase',
-                letterSpacing: '0.5px'
-              }}>
-                <span style={{ fontSize: '16px' }}>📅</span>
-                <span>Days</span>
-              </label>
-              <input 
-                type="number" 
-                min="1" 
+              <label className="field-label" htmlFor="trip-days">Days</label>
+              <input
+                id="trip-days"
+                type="number"
+                min="1"
                 max="10"
-                value={days} 
+                value={days}
                 onChange={e => {
                   setDays(parseInt(e.target.value));
                   setCityError(null); // Clear error when input changes
-                }} 
-                style={{
-                  fontSize: '16px',
-                  fontWeight: 500
                 }}
               />
             </div>
           </div>
-          
-          <div style={{ 
-            display: 'grid', 
-            gridTemplateColumns: 'repeat(auto-fit, minmax(100px, 1fr))', 
-            gap: '8px', 
-            marginBottom: '20px' 
-          }}>
+
+          <div className="chip-grid">
             {cityExamples.map(ex => (
               <button
                 key={ex}
@@ -291,71 +236,35 @@ export function FunTools() {
                   setCityError(null); // Clear error when selecting example
                 }}
                 className="btn btn-secondary"
-                style={{ fontSize: '13px' }}
               >
                 {ex}
               </button>
             ))}
           </div>
-          
-          <button 
-            className="btn btn-primary" 
-            onClick={handleCityPlan} 
+
+          <button
+            className="btn btn-primary btn-cta"
+            onClick={handleCityPlan}
             disabled={cityLoading}
-            style={{ width: '100%', fontSize: '16px', padding: '16px' }}
           >
             {cityLoading ? (
               <>
                 <div className="loader"></div>
-                <span style={{ marginLeft: '12px' }}>Creating Your Itinerary...</span>
+                <span>Planning…</span>
               </>
-            ) : '✈️ Generate Trip Plan'}
+            ) : 'Plan trip'}
           </button>
 
           {cityError && (
-            <div style={{ 
-              marginTop: '20px',
-              padding: '16px 20px',
-              background: 'rgba(220, 38, 38, 0.1)',
-              borderRadius: 'var(--border-radius-md)',
-              border: '1px solid rgba(220, 38, 38, 0.3)',
-              display: 'flex',
-              alignItems: 'flex-start',
-              gap: '12px'
-            }}>
-              <span style={{ fontSize: '18px', flexShrink: 0 }}>⚠️</span>
-              <div style={{ flex: 1 }}>
-                <p style={{ 
-                  margin: 0, 
-                  color: 'rgba(248, 113, 113, 1)',
-                  fontSize: '14px',
-                  lineHeight: '1.5'
-                }}>
-                  {cityError}
-                </p>
-              </div>
+            <div className="alert-error" role="alert">
+              <p>{cityError}</p>
             </div>
           )}
 
           {cityResult && (
-            <div style={{ 
-              marginTop: '32px',
-              padding: '28px',
-              background: 'linear-gradient(135deg, rgba(212, 175, 55, 0.05) 0%, rgba(22, 25, 32, 0.8) 100%)',
-              borderRadius: 'var(--border-radius-lg)',
-              border: '1px solid rgba(212, 175, 55, 0.2)',
-              boxShadow: '0 4px 20px rgba(0,0,0,0.3)'
-            }}>
-              <h3 style={{ 
-                fontFamily: 'var(--font-display)', 
-                color: 'var(--accent-gold)', 
-                marginTop: 0,
-                fontSize: '22px',
-                marginBottom: '20px'
-              }}>
-                Your {city} Adventure
-              </h3>
-              <div className="prose" style={{ whiteSpace: 'pre-wrap' }}>
+            <div className="result-panel">
+              <h3 className="result-title">Your {city} itinerary</h3>
+              <div className="prose prose-pre">
                 {cityResult}
               </div>
             </div>
@@ -366,19 +275,19 @@ export function FunTools() {
       {subTab === 'cravings' && (
         <div className="card">
           <div className="card-header">
-            <h2 className="card-title" style={{ margin: 0 }}>🍽️ Cravings Generator</h2>
+            <h2 className="card-title">Cravings</h2>
             <div className="model-controls">
-              <select 
+              <select
                 aria-label="Provider"
-                value={provider} 
+                value={provider}
                 onChange={e => handleProviderChange(e.target.value)}
               >
                 <option value="litellm">LiteLLM</option>
                 <option value="ollama">Ollama</option>
               </select>
-              <select 
+              <select
                 aria-label="Model"
-                value={model} 
+                value={model}
                 onChange={e => setModel(e.target.value)}
                 disabled={loadingModels || availableModels.length === 0}
               >
@@ -394,150 +303,65 @@ export function FunTools() {
               </select>
             </div>
           </div>
-          
-          <div style={{ 
-            marginBottom: '24px',
-            padding: '20px',
-            background: 'rgba(255, 255, 255, 0.02)',
-            borderRadius: 'var(--border-radius-md)',
-            border: '1px solid var(--border-subtle)'
-          }}>
-            <p style={{ 
-              color: 'var(--text-secondary)', 
-              fontSize: '14px', 
-              margin: 0,
-              lineHeight: 1.6
-            }}>
-              🎲 Can't decide what to eat? Tell us your preferences and we'll suggest something delicious!
-            </p>
-          </div>
 
-          <div style={{ marginBottom: '20px' }}>
-            <label style={{ 
-              display: 'flex',
-              alignItems: 'center',
-              gap: '8px',
-              fontSize: '12px', 
-              fontWeight: 600,
-              marginBottom: '10px',
-              color: 'var(--text-primary)',
-              textTransform: 'uppercase',
-              letterSpacing: '0.5px'
-            }}>
-              <span style={{ fontSize: '16px' }}>📍</span>
-              <span>City</span>
-            </label>
+          <p className="tool-lede">
+            Can't decide what to eat? Describe the mood and get a suggestion.
+          </p>
+
+          <div className="field">
+            <label className="field-label" htmlFor="craving-city">City</label>
             <input
+              id="craving-city"
               type="text"
               value={cravingCity}
               onChange={e => {
                 setCravingCity(e.target.value);
                 setCravingError(null); // Clear error when input changes
               }}
-              placeholder="e.g., Tokyo, Paris, New York..."
-              style={{
-                fontSize: '16px',
-                fontWeight: 500
-              }}
+              placeholder="Tokyo, Paris, New York…"
             />
           </div>
 
-          <div style={{ marginBottom: '20px' }}>
-            <label style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '8px',
-              fontSize: '12px',
-              fontWeight: 600,
-              marginBottom: '10px',
-              color: 'var(--text-primary)',
-              textTransform: 'uppercase',
-              letterSpacing: '0.5px'
-            }}>
-              <span style={{ fontSize: '16px' }}>🍴</span>
-              <span>What Are You Craving?</span>
-            </label>
-            <textarea 
-              value={craving} 
+          <div className="field">
+            <label className="field-label" htmlFor="craving-text">What are you craving?</label>
+            <textarea
+              id="craving-text"
+              value={craving}
               onChange={e => {
                 setCraving(e.target.value);
                 setCravingError(null); // Clear error when input changes
-              }} 
-              rows={4} 
-              placeholder="Describe your cravings... cuisine type, dietary needs, mood, spice level, etc."
-              style={{
-                fontSize: '15px',
-                lineHeight: '1.6'
               }}
+              rows={4}
+              placeholder="Cuisine, dietary needs, mood, spice level…"
             />
-            <p style={{
-              fontSize: '12px',
-              color: 'var(--text-muted)',
-              marginTop: '8px',
-              fontStyle: 'italic'
-            }}>
-              💡 Example: "Something spicy and Asian, vegetarian-friendly" or just type "idk" to be surprised!
+            <p className="field-hint">
+              Try "something spicy and Asian, vegetarian-friendly", or type "idk" to be surprised.
             </p>
           </div>
 
-          <button 
-            className="btn btn-primary" 
-            onClick={handleCravings} 
+          <button
+            className="btn btn-primary btn-cta"
+            onClick={handleCravings}
             disabled={cravingLoading}
-            style={{ width: '100%', fontSize: '16px', padding: '16px' }}
           >
             {cravingLoading ? (
               <>
                 <div className="loader"></div>
-                <span style={{ marginLeft: '12px' }}>Finding Your Perfect Meal...</span>
+                <span>Thinking…</span>
               </>
-            ) : '🎲 Cook Up a Suggestion'}
+            ) : 'Suggest a meal'}
           </button>
 
           {cravingError && (
-            <div style={{ 
-              marginTop: '20px',
-              padding: '16px 20px',
-              background: 'rgba(220, 38, 38, 0.1)',
-              borderRadius: 'var(--border-radius-md)',
-              border: '1px solid rgba(220, 38, 38, 0.3)',
-              display: 'flex',
-              alignItems: 'flex-start',
-              gap: '12px'
-            }}>
-              <span style={{ fontSize: '18px', flexShrink: 0 }}>⚠️</span>
-              <div style={{ flex: 1 }}>
-                <p style={{ 
-                  margin: 0, 
-                  color: 'rgba(248, 113, 113, 1)',
-                  fontSize: '14px',
-                  lineHeight: '1.5'
-                }}>
-                  {cravingError}
-                </p>
-              </div>
+            <div className="alert-error" role="alert">
+              <p>{cravingError}</p>
             </div>
           )}
 
           {cravingResult && (
-            <div style={{ 
-              marginTop: '32px',
-              padding: '28px',
-              background: 'linear-gradient(135deg, rgba(212, 175, 55, 0.05) 0%, rgba(22, 25, 32, 0.8) 100%)',
-              borderRadius: 'var(--border-radius-lg)',
-              border: '1px solid rgba(212, 175, 55, 0.2)',
-              boxShadow: '0 4px 20px rgba(0,0,0,0.3)'
-            }}>
-              <h3 style={{ 
-                fontFamily: 'var(--font-display)', 
-                color: 'var(--accent-gold)', 
-                marginTop: 0,
-                fontSize: '22px',
-                marginBottom: '20px'
-              }}>
-                We Recommend
-              </h3>
-              <div className="prose" style={{ whiteSpace: 'pre-wrap' }}>
+            <div className="result-panel">
+              <h3 className="result-title">We recommend</h3>
+              <div className="prose prose-pre">
                 {cravingResult}
               </div>
             </div>
